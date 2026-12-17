@@ -263,9 +263,9 @@ Credential names are case-insensitive and the trailing `Credential` is optional,
 `WorkloadIdentityCredential`.
 
 For CLI load tests, the optional `--aas-access-token <token>` argument accepts an already-acquired
-Artifact Signing access token, without the `Bearer` prefix. Both the normal signing provider and
-`aas_sign_mst_register` support it. For example, append `--aas-access-token "$CACHED_AAS_TOKEN"` to
-either command. The supplied token is used unchanged, without invoking `DefaultAzureCredential`,
+Artifact Signing access token, without the `Bearer` prefix. Both `azure-artifact-signing` and
+`azure-artifact-signing-mst` support it. For example, append `--aas-access-token "$CACHED_AAS_TOKEN"` to
+either signing invocation. The supplied token is used unchanged, without invoking `DefaultAzureCredential`,
 acquiring another token, or automatically refreshing it. The caller must supply a valid token for
 Artifact Signing and renew it before expiry; the service still enforces expiration and authorization.
 Default-credential exclusions do not apply to this path. An explicitly empty or invalid token argument
@@ -274,8 +274,8 @@ fails instead of falling back to another authentication method.
 **Security:** Token values are never logged by the plugin, but command-line arguments can be visible
 in process listings and shell history. Use this option only in an appropriately protected environment.
 
-`aas_sign_mst_register` uses one credential per invocation and passes that same instance to both
-its signing provider and MST proxy client. There is no process-wide credential cache. See
+`azure-artifact-signing-mst` uses one credential per provider creation and passes that same instance to both
+the signing context and MST proxy client. There is no process-wide credential cache. See
 [DefaultAzureCredential](https://learn.microsoft.com/en-us/dotnet/api/azure.identity.defaultazurecredential?view=azure-dotnet)
 for credential-chain behavior and instance-reuse guidance.
 
@@ -283,15 +283,13 @@ Programmatic callers can supply an existing `Azure.Core.TokenCredential`, includ
 that maintains its own token cache, instead of creating a new authentication object for each operation:
 
 ```csharp
-// credential is an existing TokenCredential owned by the caller.
-await command.ExecuteAsync(configuration, credential);
-
-// For signing without MST, pass the credential directly to the certificate provider.
+// Both providers accept an existing TokenCredential owned by the caller.
+AzureArtifactSigningCertificateProviderPlugin providerPlugin = new AzureArtifactSigningMstCertificateProviderPlugin();
 ICoseSigningKeyProvider signingProvider = providerPlugin.CreateProvider(configuration, logger: null, credential: credential);
 ```
 
-These are separate entry points: the combined command creates its own signing provider, while
-`CreateProvider` alone does not construct an MST client. Credential exclusions apply only when neither
+The ordinary `AzureArtifactSigningCertificateProviderPlugin` creates only the signing provider;
+the derived MST provider additionally creates the proxy client. Credential exclusions apply only when neither
 a credential nor an access token is supplied and the plugin creates a `DefaultAzureCredential`. SDK clients may still call
 `GetToken` or `GetTokenAsync`; the supplied credential controls token caching and refresh, and token
 reuse depends on the requested scope and validity. A supplied `TokenCredential` takes precedence over
@@ -306,28 +304,23 @@ with PSS padding or RS512 with PKCS1 padding. A hash not advertised by a provide
 
 #### Signing and registering with MST through Azure Artifact Signing
 
-The Azure Artifact Signing plugin also provides `aas_sign_mst_register`. This command signs the
-payload with Azure Artifact Signing, sends the original COSE Sign1 statement to the
-Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected header `394`, and writes
-the resulting transparent statement. If registration fails, no statement is written. The generic MST
-plugin and its `mst_register` command are unchanged.
+Select `--cert-provider azure-artifact-signing-mst` on the normal `sign` command to sign with
+Azure Artifact Signing and register the original COSE Sign1 statement through its MST proxy.
+The provider embeds the receipt in unprotected header `394` before `sign` writes the final statement.
+If registration fails, no statement is written. The ordinary `azure-artifact-signing` provider and
+the generic MST plugin's `mst_register` command are unchanged.
 
-The built-in `sign` command and this plugin inherit the same `SignCommandBase` in the shared
-`CoseSignTool.Abstractions` library, including its options, aliases, validation, and defaults.
-The plugin supplies the default Artifact Signing key provider and overrides the post-signing hook to
-register with MST and embed the receipt before the shared signer writes the final output.
-It runs through the normal plugin interface; no host signing dispatcher or executable reference is needed.
-CWT options such as `--cwt-sub`, `--cwt-iss`,
-`--cwt-aud`, and `--cwt`, the `--scitt` switch, and integer, string, and CBOR headers work exactly as
-they do with `sign`. Explicit certificate sources and certificate providers are also handled by `sign`.
+The MST provider inherits the existing Artifact Signing provider. All ordinary signing options,
+aliases, CWT claims, SCITT control, hash/padding, headers, and input/output behavior come directly
+from the existing `sign` command. The plugin does not implement a separate signer or option parser.
+The COSE factory invokes its optional `ICoseSign1MessageProcessor` capability after signing.
+Payloads are detached by default; add `--ep` to embed them.
 
-Like `sign`, the default is a detached payload. Use `--EmbedPayload` (`--ep`) to include the payload.
-Signature output defaults to `<payload-path>.cose`; use `--SignatureFile` (`--sf`, `--sig`, or the
-existing `--signature` alias) to choose a path, or `--PipeOutput` (`--po`) to write the final
-receipt-bearing signature to standard output. The optional JSON registration result remains separate.
+**Migration:** The standalone `aas_sign_mst_register` command is replaced by
+`sign --cert-provider azure-artifact-signing-mst`.
 
 ```bash
-CoseSignTool aas_sign_mst_register \
+CoseSignTool sign --cert-provider azure-artifact-signing-mst \
   --mst-instance-name your-mst \
   --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
   --aas-endpoint https://contoso.codesigning.azure.net/ \
@@ -336,7 +329,6 @@ CoseSignTool aas_sign_mst_register \
   --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
   --payload artifact.bin \
   --signature artifact.cose \
-  --ep \
   --cwt-sub artifact.release \
   --hash-algorithm SHA384 \
   --rsa-signature-padding PSS \
@@ -351,15 +343,16 @@ CoseSignTool aas_sign_mst_register \
 | `--aas-endpoint` | Yes | Azure Artifact Signing endpoint used to sign the payload. |
 | `--aas-account-name` | Yes | Azure Artifact Signing account name. |
 | `--aas-cert-profile-name` | Yes | Certificate profile used for signing and proxy authorization. |
-| `--payload` | No | Payload file to sign. Omit this option or use `-` to read binary payload bytes from standard input. |
-| `--signature` | No | Alias for `--SignatureFile`. Defaults to `<payload-path>.cose`; required for standard input unless `--PipeOutput` is used. |
-| `--EmbedPayload`, `--ep` | No | Include the payload in the signed statement. Defaults to false, as with `sign`. |
+| `--payload` | No | Payload file to sign. Omit this option to read standard input, as with `sign`. |
+| `--signature`, `--sf` | No | Output path for the receipt-bearing signature. Defaults to `<payload-path>.cose`; stdin requires an explicit path or `--po`. |
+| `--ep` | No | Embed the payload instead of using the detached default. |
+| `--po` | No | Write the final receipt-bearing signature to standard output. |
 | `--hash-algorithm` | No | Generic signing hash: SHA256, SHA384, or SHA512. |
 | `--rsa-signature-padding` | No | Generic RSA padding: PSS or PKCS1. |
 | `--cbor-protected-headers` | No | Generic protected headers whose values are base64-encoded complete CBOR data items. |
 | `--cbor-unprotected-headers` | No | Generic unprotected headers whose values are base64-encoded complete CBOR data items. |
-| `--output` | No | JSON output file containing the transparency receipt. |
-| `--timeout` | No | Combined signing and MST registration timeout in seconds; defaults to 60. The inherited `--MaxWaitTime` (`--wait`) also limits signing, as with `sign`. |
+| `--output` | No | Separate JSON registration result; must not overwrite the payload or signature. |
+| `--timeout` | No | MST registration timeout in seconds; defaults to 60. The normal `sign --wait` timeout also applies to the complete signing operation. |
 | `--correlation-id` | No | Correlation ID sent to Azure Artifact Signing. |
 | `--aas-exclude-credentials` | No | Credentials excluded from the shared Artifact Signing credential chain. |
 

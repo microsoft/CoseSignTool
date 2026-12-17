@@ -355,7 +355,9 @@ public class CoseSignTool
             }
 
             // Build configuration from the provider
-            IConfigurationRoot configuration = new ConfigurationRoot([provider]);
+            IConfigurationRoot configuration = new ConfigurationBuilder()
+                .AddCommandLine(args, commandOptions)
+                .Build();
 
             // Configure logging based on command-line flags
             IPluginLogger logger = CreateLoggerFromConfiguration(configuration);

@@ -94,6 +94,7 @@ public class PluginLoadContextAdvancedTests
             "CoseSignTool.Abstractions",
             "CoseSign1.Abstractions",
             "CoseSign1.Headers",
+            "System.Security.Cryptography.Cose",
         };
 
         foreach (string assemblyName in sharedContracts)
@@ -198,6 +199,7 @@ public class PluginLoadContextAdvancedTests
             "CoseHandlerExtensions",
             "CoseIndirectSignatureV2",
             "CoseSignTool.Abstractions.Extras", // looks like an extension but is a different assembly
+            "System.Security.Cryptography.Cose.Extras",
         };
 
         foreach (string assemblyName in thirdPartyImpostors)

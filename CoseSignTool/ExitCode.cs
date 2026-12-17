@@ -3,9 +3,6 @@
 
 namespace CoseSignTool;
 
-/// <summary>
-/// Exit codes shared by built-in commands and signing extensions.
-/// </summary>
 public enum ExitCode
 {
     /// <summary>

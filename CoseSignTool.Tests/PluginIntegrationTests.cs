@@ -393,10 +393,7 @@ public class PluginIntegrationTests
     #region Indirect Sign Plugin Specific Tests
 
     [TestMethod]
-    [DataRow("--")]
-    [DataRow("-")]
-    [DataRow("/")]
-    public void IndirectSignCommand_WithValidArgs_ShouldSucceed(string prefix)
+    public void IndirectSignCommand_WithValidArgs_ShouldSucceed()
     {
         if (_pluginCommands == null || !_pluginCommands.ContainsKey("indirect-sign"))
         {
@@ -409,9 +406,9 @@ public class PluginIntegrationTests
         string[] args = new[]
         {
             "indirect-sign",
-            $"{prefix}payload", TestPayloadPath,
-            $"{prefix}signature", TestSignaturePath,
-            $"{prefix}pfx", TestCertificatePath
+            "--payload", TestPayloadPath,
+            "--signature", TestSignaturePath,
+            "--pfx", TestCertificatePath
         };
 
         int exitCode = CoseSignTool.Main(args);

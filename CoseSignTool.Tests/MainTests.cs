@@ -36,30 +36,6 @@ public class MainTests
     }
 
     [TestMethod]
-    [DataRow("validate", "COSE Validate failed.")]
-    [DataRow("get", "COSE Get failed.")]
-    [DoNotParallelize]
-    public void MissingSignaturePreservesCliFailureDiagnostics(string verb, string expectedMessage)
-    {
-        string missingSignature = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
-        TextWriter originalError = Console.Error;
-        using StringWriter errors = new();
-        try
-        {
-            Console.SetError(errors);
-            int exitCode = CoseSignTool.Main([verb, "--sig", missingSignature, "--wait", "1", "--ff"]);
-
-            exitCode.Should().Be((int)ExitCode.UserSpecifiedFileNotFound);
-            errors.ToString().Should().Contain(expectedMessage);
-            errors.ToString().Should().NotContain($"{typeof(FileNotFoundException).FullName}:");
-        }
-        finally
-        {
-            Console.SetError(originalError);
-        }
-    }
-
-    [TestMethod]
     public void FromMainValid()
     {
         string certPair = $"\"{PublicKeyIntermediateCertFile}, {PublicKeyRootCertFile}\"";

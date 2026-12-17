@@ -322,6 +322,11 @@ public class CoseSignTool
     /// <returns>An exit code indicating success or failure.</returns>
     private static ExitCode RunPluginCommand(IPluginCommand command, string[] args)
     {
+        if (command is ISigningCommand signingCommand)
+        {
+            return RunSigningPluginCommand(signingCommand, args);
+        }
+
         CommandLineConfigurationProvider? provider;
         string? badArg;
 
@@ -335,7 +340,7 @@ public class CoseSignTool
             {
                 commandOptions[$"--{option.Key}"] = option.Key;
             }
-            
+
             // Add universal logging options
             commandOptions["--verbose"] = "verbose";
             commandOptions["-v"] = "verbose";
@@ -373,6 +378,69 @@ public class CoseSignTool
         catch (Exception ex)
         {
             return Fail(ExitCode.UnknownError, ex);
+        }
+    }
+
+    /// <summary>
+    /// Runs a signing plugin with the built-in sign command's options and implementation.
+    /// </summary>
+    /// <param name="command">The plugin operation applied after signing.</param>
+    /// <param name="args">Signing and plugin command arguments.</param>
+    /// <returns>The combined operation's exit code.</returns>
+    internal static ExitCode RunSigningPluginCommand(ISigningCommand command, string[] args)
+    {
+        try
+        {
+            Dictionary<string, string> options = new(GetSignOptionsWithCertProvider(args), StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> option in command.Options)
+            {
+                options.TryAdd($"--{option.Key}", option.Key);
+            }
+
+            options["--verbose"] = "verbose";
+            options["--quiet"] = "quiet";
+            options["--verbosity"] = "verbosity";
+            options["--v"] = "verbose";
+            options["--q"] = "quiet";
+
+            CommandLineConfigurationProvider? provider = CoseCommand.LoadCommandLineArgs(args, options, out string? badArg);
+            if (provider is null)
+            {
+                return Usage($"{command.Usage}{Environment.NewLine}{SignCommand.Usage}", badArg);
+            }
+
+            if (provider.TryGet(nameof(SignCommand.PayloadFile), out string? payloadPath) && payloadPath == "-")
+            {
+                provider.Set(nameof(SignCommand.PayloadFile), null);
+            }
+
+            using ConfigurationRoot configuration = new(new List<IConfigurationProvider> { provider });
+            SignCommand signCommand = new(provider);
+            signCommand.SetCertificateProviderPluginManager(CertificateProviderManager);
+            command.SetLogger(signCommand.PipeOutput
+                ? new ConsolePluginLogger(LogLevel.Quiet)
+                : CreateLoggerFromConfiguration(configuration));
+
+            return (ExitCode)(int)command.ExecuteAsync(
+                configuration,
+                (defaultProvider, processSignatureAsync, cancellationToken) =>
+                {
+                    ExitCode result = signCommand.Run(defaultProvider, processSignatureAsync, cancellationToken);
+                    configuration[nameof(SignCommand.SignatureFile)] = signCommand.PipeOutput ? null : signCommand.SignatureFile?.FullName;
+                    return Task.FromResult((PluginExitCode)(int)result);
+                }).ConfigureAwait(false).GetAwaiter().GetResult();
+        }
+        catch (FileNotFoundException ex)
+        {
+            return Fail(ExitCode.UserSpecifiedFileNotFound, ex);
+        }
+        catch (ArgumentException ex)
+        {
+            return Fail(ExitCode.InvalidArgumentValue, ex);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Fail(ExitCode.InvalidArgumentValue, ex);
         }
     }
 

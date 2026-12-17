@@ -18,6 +18,7 @@ public class SignCommand : CoseCommand
     /// </summary>
     private static readonly Dictionary<string, string> PrivateOptions = new()
     {
+        ["--signature"] = "SignatureFile",
         ["--EmbedPayload"] = "EmbedPayload",
         ["--ep"] = "EmbedPayload",
         ["--PipeOutput"] = "PipeOutput",
@@ -62,8 +63,10 @@ public class SignCommand : CoseCommand
         ["--StringUnProtectedHeaders"] = "StringUnProtectedHeaders",
         ["--suh"] = "StringUnProtectedHeaders",
         ["--CborProtectedHeaders"] = "CborProtectedHeaders",
+        ["--cbor-protected-headers"] = "CborProtectedHeaders",
         ["--cbph"] = "CborProtectedHeaders",
         ["--CborUnProtectedHeaders"] = "CborUnProtectedHeaders",
+        ["--cbor-unprotected-headers"] = "CborUnProtectedHeaders",
         ["--cbuh"] = "CborUnProtectedHeaders",
         ["--CwtIssuer"] = "CwtIssuer",
         ["--cwt-iss"] = "CwtIssuer",
@@ -283,6 +286,14 @@ public class SignCommand : CoseCommand
     /// <exception cref="ArgumentNullException">No certificate filepath or thumbprint was given.</exception>
     public override ExitCode Run()
     {
+        return Run(defaultSigningKeyProvider: null, processSignatureAsync: null, CancellationToken.None);
+    }
+
+    internal ExitCode Run(
+        ICoseSigningKeyProvider? defaultSigningKeyProvider,
+        Func<ReadOnlyMemory<byte>, CancellationToken, Task<ReadOnlyMemory<byte>>>? processSignatureAsync,
+        CancellationToken cancellationToken)
+    {
         // Get the payload as a Stream, either piped in or from file.
         ExitCode exitCode = TryGetStreamFromPipeOrFile(PayloadFile, nameof(PayloadFile), out Stream? payloadStream);
         if (exitCode != ExitCode.Success || payloadStream is null)
@@ -294,7 +305,22 @@ public class SignCommand : CoseCommand
         ICoseSigningKeyProvider signingKeyProvider;
         try
         {
-            signingKeyProvider = LoadSigningKeyProvider();
+            bool hasExplicitSigningSource = !string.IsNullOrWhiteSpace(CertProvider)
+                || !string.IsNullOrWhiteSpace(PfxCertificate)
+                || !string.IsNullOrWhiteSpace(PemCertificate)
+                || !string.IsNullOrWhiteSpace(Thumbprint);
+            if (defaultSigningKeyProvider is not null && !hasExplicitSigningSource)
+            {
+                signingKeyProvider = defaultSigningKeyProvider;
+                if (signingKeyProvider is ISupportsScittCompliance scittProvider)
+                {
+                    scittProvider.EnableScittCompliance = EnableScittCompliance;
+                }
+            }
+            else
+            {
+                signingKeyProvider = LoadSigningKeyProvider();
+            }
         }
         catch (Exception ex) when (ex is CoseSign1CertificateException or FileNotFoundException or CryptographicException or ArgumentException or InvalidOperationException)
         {
@@ -370,6 +396,8 @@ public class SignCommand : CoseCommand
 
             // Create a cancellation token with timeout (default 30 seconds from MaxWaitTime)
             using CancellationTokenSource timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(MaxWaitTime));
+            using CancellationTokenSource linkedCts =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             // Generate the COSE signature asynchronously with cancellation support.
             CoseSign1MessageFactory messageFactory = new();
@@ -384,8 +412,16 @@ public class SignCommand : CoseCommand
                 EmbedPayload,
                 ContentType ?? CoseSign1MessageFactory.DEFAULT_CONTENT_TYPE,
                 headerExtender,
-                timeoutCts.Token,
+                linkedCts.Token,
                 signingOptions).ConfigureAwait(false).GetAwaiter().GetResult();
+
+            if (processSignatureAsync is not null)
+            {
+                signedBytes = processSignatureAsync(signedBytes, cancellationToken)
+                    .ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             // Write the signature to stream or file.
             if (PipeOutput)

@@ -7,70 +7,44 @@ extern alias IdentityAlias;
 
 namespace CoseSignTool.AzureArtifactSigning.Plugin;
 
-using System.Security.Cryptography;
 using System.Security.Cryptography.Cose;
+using System.Text.Json;
 using Azure;
 using Azure.ArtifactSigning.MST;
 using Azure.Core;
-using CoseSign1;
 using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Abstractions.Interfaces;
 using CoseSign1.Transparent.Extensions;
 using CoseSignTool.Abstractions;
-using CoseSignTool.Abstractions.Helpers;
 using Microsoft.Extensions.Configuration;
-using System.Text.Json;
 using AuthenticationFailedException = IdentityAlias::Azure.Identity.AuthenticationFailedException;
 
 /// <summary>
 /// Signs a payload with Azure Artifact Signing and registers the generated COSE Sign1 statement
 /// with Microsoft Signing Transparency through the Azure Artifact Signing proxy.
 /// </summary>
-public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase
+public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase, ISigningCommand
 {
     private static readonly JsonSerializerOptions ResultJsonOptions = new() { WriteIndented = true };
 
     private readonly Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory;
-    private readonly Func<Stream> openStandardInput;
-    private readonly Func<
-        Stream,
-        IConfiguration,
-        IPluginLogger,
-        TokenCredential,
-        string,
-        HashAlgorithmName,
-        RSASignaturePadding,
-        ICoseHeaderExtender?,
-        CancellationToken,
-        Task<ReadOnlyMemory<byte>>> signPayloadAsync;
+    private readonly SignCommandHandler? signAsync;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AzureArtifactSigningSignMstRegisterCommand"/> class.
     /// </summary>
     public AzureArtifactSigningSignMstRegisterCommand()
-        : this(CreateTransparencyClient, SignPayloadAsync)
+        : this(CreateTransparencyClient)
     {
     }
 
     internal AzureArtifactSigningSignMstRegisterCommand(
         Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory,
-        Func<
-            Stream,
-            IConfiguration,
-            IPluginLogger,
-            TokenCredential,
-            string,
-            HashAlgorithmName,
-            RSASignaturePadding,
-            ICoseHeaderExtender?,
-            CancellationToken,
-            Task<ReadOnlyMemory<byte>>>? signPayloadAsync = null,
-        Func<Stream>? openStandardInput = null)
+        SignCommandHandler? signAsync = null)
     {
         this.transparencyClientFactory = transparencyClientFactory
             ?? throw new ArgumentNullException(nameof(transparencyClientFactory));
-        this.signPayloadAsync = signPayloadAsync ?? SignPayloadAsync;
-        this.openStandardInput = openStandardInput ?? Console.OpenStandardInput;
+        this.signAsync = signAsync;
     }
 
     /// <inheritdoc/>
@@ -84,11 +58,9 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     public override string Usage =>
         "CoseSignTool aas_sign_mst_register --mst-instance-name <name> --proxy-endpoint <aas-proxy-url> " +
         "--aas-endpoint <aas-signing-url> --aas-account-name <name> --aas-cert-profile-name <name> " +
-        "[--payload <file|->] --signature <statement-output-file> [--output <result-file>] " +
-        "[--ContentType <media-type>] " +
-        "[--hash-algorithm <SHA256|SHA384|SHA512>] [--rsa-signature-padding <PSS|PKCS1>] " +
-        "[--cbor-protected-headers <label=base64-cbor>] " +
-        "[--timeout <seconds>] [--correlation-id <id>] [--aas-access-token <token>] [--aas-exclude-credentials <names>]";
+        "[all sign options] [--signature <statement-output-file>] [--output <result-file>] " +
+        "[--timeout <seconds>] [--correlation-id <id>] [--aas-access-token <token>] [--aas-exclude-credentials <names>]. " +
+        "Signing inputs and defaults are identical to sign; the final signature includes the MST receipt.";
 
     /// <inheritdoc/>
     public override IDictionary<string, string> Options
@@ -102,19 +74,12 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 ["aas-endpoint"] = "Azure Artifact Signing endpoint URL used to sign the payload (required)",
                 ["aas-account-name"] = "Azure Artifact Signing account name (required)",
                 ["aas-cert-profile-name"] = "Azure Artifact Signing certificate profile name (required)",
-                ["payload"] = "Path to the payload file to sign (omit or use - for standard input)",
-                ["signature"] = "Path where the transparent COSE Sign1 statement is written (required)",
+                ["signature"] = "Alias for sign's --SignatureFile; writes the final receipt-bearing signature",
                 ["output"] = "Optional path for the JSON registration result",
                 ["timeout"] = "Combined signing and MST registration timeout in seconds (default: 60)",
                 ["correlation-id"] = "Optional correlation ID sent to Azure Artifact Signing",
                 [AzureArtifactSigningCertificateProviderPlugin.AccessTokenKey] = "Optional already-acquired Artifact Signing bearer token (caller manages renewal)",
                 ["aas-exclude-credentials"] = "Comma-separated DefaultAzureCredential implementations to exclude",
-                ["ContentType"] = "MIME type to set in the COSE protected header (default: application/cose)",
-                ["cty"] = "Alias for --ContentType",
-                ["hash-algorithm"] = "The hash algorithm to use (SHA256, SHA384, or SHA512; default: SHA256)",
-                ["rsa-signature-padding"] = "The RSA signature padding to use (PSS or PKCS1; default: PSS)",
-                ["cbor-protected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-protected-headers"],
-                ["cbor-unprotected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-unprotected-headers"],
             };
 
             return options;
@@ -126,7 +91,16 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         IConfiguration configuration,
         CancellationToken cancellationToken = default)
     {
-        return this.ExecuteAsync(configuration, credential: null, cancellationToken);
+        return this.ExecuteAsync(configuration, credential: null, this.signAsync, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<PluginExitCode> ExecuteAsync(
+        IConfiguration configuration,
+        SignCommandHandler signAsync,
+        CancellationToken cancellationToken = default)
+    {
+        return this.ExecuteAsync(configuration, credential: null, signAsync, cancellationToken);
     }
 
     /// <summary>
@@ -141,10 +115,19 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     /// </param>
     /// <param name="cancellationToken">Token to cancel the operation.</param>
     /// <returns>The command exit code.</returns>
-    public async Task<PluginExitCode> ExecuteAsync(
+    public Task<PluginExitCode> ExecuteAsync(
         IConfiguration configuration,
         TokenCredential? credential,
         CancellationToken cancellationToken = default)
+    {
+        return this.ExecuteAsync(configuration, credential, this.signAsync, cancellationToken);
+    }
+
+    private async Task<PluginExitCode> ExecuteAsync(
+        IConfiguration configuration,
+        TokenCredential? credential,
+        SignCommandHandler? signAsync,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -153,16 +136,8 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             string aasEndpoint = GetRequiredNonWhitespaceValue(configuration, "aas-endpoint");
             string accountName = GetRequiredNonWhitespaceValue(configuration, "aas-account-name");
             string certificateProfileName = GetRequiredNonWhitespaceValue(configuration, "aas-cert-profile-name");
-            string? payloadPath = GetOptionalValue(configuration, "payload");
-            bool useStandardInput = string.IsNullOrWhiteSpace(payloadPath) || payloadPath == "-";
-            string signaturePath = GetRequiredNonWhitespaceValue(configuration, "signature");
             string? outputPath = GetOptionalValue(configuration, "output");
             string? correlationId = GetOptionalValue(configuration, "correlation-id");
-            string contentType = GetOptionalValue(
-                configuration,
-                "ContentType",
-                GetOptionalValue(configuration, "cty", CoseSign1MessageFactory.DEFAULT_CONTENT_TYPE))
-                ?? CoseSign1MessageFactory.DEFAULT_CONTENT_TYPE;
 
             if (!TryCreateHttpsEndpoint(proxyEndpoint, out Uri? proxyEndpointUri))
             {
@@ -182,30 +157,14 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 return PluginExitCode.InvalidArgumentValue;
             }
 
-            if (!useStandardInput && !File.Exists(payloadPath))
-            {
-                Logger.LogError($"Payload file not found: {payloadPath}");
-                return PluginExitCode.UserSpecifiedFileNotFound;
-            }
-
             // Validate authentication settings before signing; credential construction does not acquire a token.
             // Credential-chain behavior: https://learn.microsoft.com/en-us/dotnet/api/azure.identity.defaultazurecredential?view=azure-dotnet
             credential ??= AzureArtifactSigningCertificateProviderPlugin.CreateCredential(configuration, Logger);
 
-            HashAlgorithmName hashAlgorithm;
-            RSASignaturePadding rsaSignaturePadding;
-            try
+            if (signAsync is null)
             {
-                hashAlgorithm = ParseHashAlgorithm(configuration["hash-algorithm"]);
-                rsaSignaturePadding = ParseRsaSignaturePadding(configuration["rsa-signature-padding"]);
+                throw new InvalidOperationException("This operation requires the host's sign command pipeline.");
             }
-            catch (InvalidOperationException ex)
-            {
-                Logger.LogError(ex.Message);
-                return PluginExitCode.InvalidArgumentValue;
-            }
-
-            ICoseHeaderExtender? headerExtender = CoseHeaderHelper.CreateHeaderExtender(configuration);
 
             using CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(timeoutSeconds));
             using CancellationTokenSource linkedCts =
@@ -213,69 +172,58 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
 
             TransparencyClient client = this.transparencyClientFactory(proxyEndpointUri!, credential);
 
-            Logger.LogInformation("Signing payload with Azure Artifact Signing...");
+            Logger.LogInformation("Signing payload and registering with MST through Azure Artifact Signing...");
             Logger.LogVerbose($"  Signing endpoint: {aasEndpointUri}");
             Logger.LogVerbose($"  Account: {accountName}");
             Logger.LogVerbose($"  Certificate profile: {certificateProfileName}");
-            Logger.LogVerbose($"  Payload: {(useStandardInput ? "standard input" : payloadPath)}");
+            AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
+            ICoseSigningKeyProvider signingKeyProvider = providerPlugin.CreateProvider(configuration, Logger, credential);
+            byte[] receipt = Array.Empty<byte>();
+            PluginExitCode exitCode = await signAsync(
+                signingKeyProvider,
+                async (statement, token) =>
+                {
+                    Logger.LogInformation("Registering the generated COSE statement with MST through Azure Artifact Signing...");
+                    using Stream statementStream = BinaryData.FromBytes(statement).ToStream();
+                    Response<Stream> response = await client.RegisterTransparencyAsync(
+                        accountName,
+                        certificateProfileName,
+                        mstInstanceName,
+                        statementStream,
+                        correlationId,
+                        token).ConfigureAwait(false);
 
-            ReadOnlyMemory<byte> statement;
-            await using (Stream payloadStream = useStandardInput ? this.openStandardInput() : File.OpenRead(payloadPath!))
-            {
-                statement = await this.signPayloadAsync(
-                    payloadStream,
-                    configuration,
-                    Logger,
-                    credential,
-                    contentType,
-                    hashAlgorithm,
-                    rsaSignaturePadding,
-                    headerExtender,
-                    linkedCts.Token).ConfigureAwait(false);
-            }
+                    await using (Stream receiptStream = response.Value)
+                    {
+                        if (receiptStream.CanSeek)
+                        {
+                            receipt = new byte[checked((int)(receiptStream.Length - receiptStream.Position))];
+                            await receiptStream.ReadExactlyAsync(receipt, token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // The embedding API needs an exact byte[]; buffer only when the length is unknown.
+                            using MemoryStream receiptBuffer = new();
+                            await receiptStream.CopyToAsync(receiptBuffer, token).ConfigureAwait(false);
+                            receipt = receiptBuffer.ToArray();
+                        }
+                    }
 
-            Logger.LogInformation("Registering the generated COSE statement with MST through Azure Artifact Signing...");
-            Logger.LogVerbose($"  MST instance: {mstInstanceName}");
-            Logger.LogVerbose($"  Proxy endpoint: {proxyEndpointUri}");
-            Logger.LogVerbose($"  Signature: {signaturePath} ({statement.Length} bytes)");
+                    if (receipt.Length == 0)
+                    {
+                        throw new InvalidOperationException("Azure Artifact Signing returned an empty transparency receipt.");
+                    }
 
-            using Stream statementStream = BinaryData.FromBytes(statement).ToStream();
-            Response<Stream> response = await client.RegisterTransparencyAsync(
-                accountName,
-                certificateProfileName,
-                mstInstanceName,
-                statementStream,
-                correlationId,
+                    CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(statement.Span);
+                    transparentStatement.AddReceipts(new List<byte[]> { receipt });
+                    return transparentStatement.Encode();
+                },
                 linkedCts.Token).ConfigureAwait(false);
-
-            byte[] receipt;
-            await using (Stream receiptStream = response.Value)
+            if (exitCode != PluginExitCode.Success)
             {
-                if (receiptStream.CanSeek)
-                {
-                    receipt = new byte[checked((int)(receiptStream.Length - receiptStream.Position))];
-                    await receiptStream.ReadExactlyAsync(receipt, linkedCts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    // The embedding API needs an exact byte[]; buffer only when the length is unknown.
-                    using MemoryStream receiptBuffer = new();
-                    await receiptStream.CopyToAsync(receiptBuffer, linkedCts.Token).ConfigureAwait(false);
-                    receipt = receiptBuffer.ToArray();
-                }
+                return exitCode;
             }
 
-            if (receipt.Length == 0)
-            {
-                throw new InvalidOperationException("Azure Artifact Signing returned an empty transparency receipt.");
-            }
-
-            CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(statement.Span);
-            transparentStatement.AddReceipts(new List<byte[]> { receipt });
-            byte[] transparentStatementBytes = transparentStatement.Encode();
-            await File.WriteAllBytesAsync(signaturePath, transparentStatementBytes, linkedCts.Token).ConfigureAwait(false);
-
-            Logger.LogInformation($"Transparent COSE statement written to: {signaturePath}");
             Logger.LogInformation("Signing and registration through Azure Artifact Signing completed successfully.");
 
             if (!string.IsNullOrWhiteSpace(outputPath))
@@ -285,8 +233,8 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                     AccountName = accountName,
                     CertificateProfileName = certificateProfileName,
                     MstInstanceName = mstInstanceName,
-                    PayloadPath = payloadPath,
-                    SignaturePath = signaturePath,
+                    PayloadPath = configuration["PayloadFile"],
+                    SignaturePath = configuration["SignatureFile"],
                     RegistrationTime = DateTime.UtcNow,
                     TransparencyReceipt = receipt,
                 };
@@ -367,36 +315,6 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             && string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task<ReadOnlyMemory<byte>> SignPayloadAsync(
-        Stream payload,
-        IConfiguration configuration,
-        IPluginLogger logger,
-        TokenCredential credential,
-        string contentType,
-        HashAlgorithmName hashAlgorithm,
-        RSASignaturePadding rsaSignaturePadding,
-        ICoseHeaderExtender? headerExtender,
-        CancellationToken cancellationToken)
-    {
-        AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
-        ICoseSigningKeyProvider signingKeyProvider = providerPlugin.CreateProvider(configuration, logger, credential);
-        CoseSign1MessageFactory messageFactory = new();
-        CoseSign1MessageSigningOptions signingOptions = new()
-        {
-            HashAlgorithm = hashAlgorithm,
-            RsaSignaturePadding = rsaSignaturePadding,
-        };
-
-        return await messageFactory.CreateCoseSign1MessageBytesAsync(
-            payload,
-            signingKeyProvider,
-            embedPayload: true,
-            contentType: contentType,
-            headerExtender: headerExtender,
-            cancellationToken: cancellationToken,
-            signingOptions: signingOptions).ConfigureAwait(false);
-    }
-
     private static TransparencyClient CreateTransparencyClient(
         Uri endpoint,
         TokenCredential credential)
@@ -421,27 +339,4 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             && timeoutSeconds > 0;
     }
 
-    private static HashAlgorithmName ParseHashAlgorithm(string? hashAlgorithm)
-    {
-        return (hashAlgorithm ?? HashAlgorithmName.SHA256.Name).ToUpperInvariant() switch
-        {
-            "SHA256" => HashAlgorithmName.SHA256,
-            "SHA384" => HashAlgorithmName.SHA384,
-            "SHA512" => HashAlgorithmName.SHA512,
-            _ => throw new InvalidOperationException(
-                $"Unsupported hash algorithm '{hashAlgorithm}'. Supported values are SHA256, SHA384, and SHA512."),
-        };
-    }
-
-    private static RSASignaturePadding ParseRsaSignaturePadding(string? rsaSignaturePadding)
-    {
-        string normalizedPadding = (rsaSignaturePadding ?? "PSS").Replace("-", string.Empty).ToUpperInvariant();
-        return normalizedPadding switch
-        {
-            "PSS" or "PS" => RSASignaturePadding.Pss,
-            "PKCS1" or "PKCS1V15" or "RS" => RSASignaturePadding.Pkcs1,
-            _ => throw new InvalidOperationException(
-                $"Unsupported RSA signature padding '{rsaSignaturePadding}'. Supported values are PSS and PKCS1."),
-        };
-    }
 }

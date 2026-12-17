@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography.Cose;
+using System.Threading;
+using System.Threading.Tasks;
 using CoseSign1.Certificates.Exceptions;
 using CoseSign1.Certificates.Extensions;
 using CoseSign1.Headers.Extensions;
@@ -44,6 +46,177 @@ public class SignCommandTests
         File.WriteAllBytes(PublicKeyIntermediateCertFile, Int1Priv.Export(X509ContentType.Cert));
         File.WriteAllBytes(PrivateKeyCertFileChained, Leaf1Priv.Export(X509ContentType.Pkcs12));
         File.WriteAllBytes(PrivateKeyCertFileChainedWithPassword, Leaf1Priv.Export(X509ContentType.Pkcs12, CertPassword));
+    }
+
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SigningPlugin_UsesMainSigningOptionsAndWritesProcessedSignature(bool embedPayload)
+    {
+        string payloadPath = FileSystemUtils.GeneratePayloadFile();
+        string signaturePath = Path.GetTempFileName();
+        RecordingSigningCommand command = new(SelfSignedCert);
+        List<string> args =
+        [
+            "/p", payloadPath, "--signature", signaturePath,
+            "--cwt-iss", "did:example:issuer", "--cwt-sub", "test.subject",
+            "--cwt-aud", "test.audience", "--cwt", "42:custom-claim",
+            "--ha", "SHA384", "--rsp", "PKCS1", "--cty", "application/json",
+            "--sph", "document-type=manifest", "--iph", "revision=7",
+            "--suh", "description=test",
+            "--cbor-protected-headers", "external-signatures=RAECAwQ=",
+        ];
+        if (embedPayload)
+        {
+            args.AddRange(["--ep", "--pfx", PrivateKeyCertFileSelfSigned]);
+        }
+
+        try
+        {
+            ExitCode result = CoseSignTool.RunSigningPluginCommand(command, args.ToArray());
+
+            result.Should().Be(ExitCode.Success);
+            CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signaturePath));
+            message.TryGetCwtClaims(out CoseSign1.Headers.CwtClaims? claims).Should().BeTrue();
+            claims!.Issuer.Should().Be("did:example:issuer");
+            claims.Subject.Should().Be("test.subject");
+            claims.Audience.Should().Be("test.audience");
+            claims.CustomClaims[42].Should().Be("custom-claim");
+            message.ProtectedHeaders[CoseHeaderLabel.Algorithm].GetValueAsInt32().Should().Be(-258);
+            message.ProtectedHeaders[CoseHeaderLabel.ContentType].GetValueAsString().Should().Be("application/json");
+            message.ProtectedHeaders[new CoseHeaderLabel("document-type")].GetValueAsString().Should().Be("manifest");
+            message.ProtectedHeaders[new CoseHeaderLabel("revision")].GetValueAsInt32().Should().Be(7);
+            message.ProtectedHeaders[new CoseHeaderLabel("external-signatures")].EncodedValue.ToArray()
+                .Should().Equal(0x44, 0x01, 0x02, 0x03, 0x04);
+            message.UnprotectedHeaders[new CoseHeaderLabel("description")].GetValueAsString().Should().Be("test");
+            message.UnprotectedHeaders[new CoseHeaderLabel("registered")].GetValueAsString().Should().Be("receipt");
+            command.SubmittedStatement.Should().NotBeNull();
+            CoseMessage.DecodeSign1(command.SubmittedStatement!).UnprotectedHeaders
+                .ContainsKey(new CoseHeaderLabel("registered")).Should().BeFalse();
+            using RSA publicKey = SelfSignedCert.GetRSAPublicKey()!;
+            if (embedPayload)
+            {
+                message.Content!.Value.ToArray().Should().Equal(File.ReadAllBytes(payloadPath));
+                message.VerifyEmbedded(publicKey).Should().BeTrue();
+            }
+            else
+            {
+                message.Content.Should().BeNull();
+                message.VerifyDetached(publicKey, File.ReadAllBytes(payloadPath)).Should().BeTrue();
+            }
+        }
+        finally
+        {
+            File.Delete(payloadPath);
+            File.Delete(signaturePath);
+        }
+    }
+
+    [TestMethod]
+    public void SigningPlugin_UsesMainOutputDefaultAndScittSwitch()
+    {
+        string payloadPath = FileSystemUtils.GeneratePayloadFile();
+        string signaturePath = $"{payloadPath}.cose";
+        RecordingSigningCommand command = new(SelfSignedCert);
+        try
+        {
+            ExitCode result = CoseSignTool.RunSigningPluginCommand(
+                command, ["--PayloadFile", payloadPath, "--scitt", "false"]);
+
+            result.Should().Be(ExitCode.Success);
+            CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signaturePath));
+            message.Content.Should().BeNull();
+            message.TryGetCwtClaims(out _).Should().BeFalse();
+            command.SignaturePath.Should().Be(signaturePath);
+            message.UnprotectedHeaders[new CoseHeaderLabel("registered")].GetValueAsString().Should().Be("receipt");
+        }
+        finally
+        {
+            File.Delete(payloadPath);
+            File.Delete(signaturePath);
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow("--hash-algorithm", "MD5")]
+    [DataRow("--rsa-signature-padding", "invalid")]
+    public void SigningPlugin_RejectsInvalidSigningOptionsBeforeRegistration(string option, string value)
+    {
+        RecordingSigningCommand command = new(SelfSignedCert);
+
+        ExitCode result = CoseSignTool.RunSigningPluginCommand(command, [option, value]);
+
+        result.Should().Be(ExitCode.InvalidArgumentValue);
+        command.SubmittedStatement.Should().BeNull();
+    }
+
+    [TestMethod]
+    public void SigningPlugin_RegistrationFailureDoesNotWriteUnsignedOrPartialOutput()
+    {
+        string payloadPath = FileSystemUtils.GeneratePayloadFile();
+        string signaturePath = $"{payloadPath}.cose";
+        RecordingSigningCommand command = new(SelfSignedCert) { FailRegistration = true };
+        try
+        {
+            ExitCode result = CoseSignTool.RunSigningPluginCommand(command, ["--p", payloadPath]);
+
+            result.Should().Be(ExitCode.UnknownError);
+            command.SubmittedStatement.Should().NotBeNull();
+            File.Exists(signaturePath).Should().BeFalse();
+        }
+        finally
+        {
+            File.Delete(payloadPath);
+            File.Delete(signaturePath);
+        }
+    }
+
+    private sealed class RecordingSigningCommand(X509Certificate2 certificate) : PluginCommandBase, ISigningCommand
+    {
+        public override string Name => "test_sign_register";
+
+        public override string Description => "Registers a signed statement for testing.";
+
+        public override string Usage => Name;
+
+        public override IDictionary<string, string> Options => new Dictionary<string, string>();
+
+        public byte[]? SubmittedStatement { get; private set; }
+
+        public string? SignaturePath { get; private set; }
+
+        public bool FailRegistration { get; init; }
+
+        public override Task<PluginExitCode> ExecuteAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
+        {
+            throw new AssertFailedException("Signing plugins must receive the host signing pipeline.");
+        }
+
+        public async Task<PluginExitCode> ExecuteAsync(
+            IConfiguration configuration,
+            SignCommandHandler signAsync,
+            CancellationToken cancellationToken = default)
+        {
+            ICoseSigningKeyProvider provider = new CoseSign1.Certificates.Local.X509Certificate2CoseSigningKeyProvider(
+                signingCertificate: certificate);
+            PluginExitCode result = await signAsync(
+                provider,
+                (statement, _) =>
+                {
+                    this.SubmittedStatement = statement.ToArray();
+                    if (this.FailRegistration)
+                    {
+                        throw new InvalidOperationException("Registration failed.");
+                    }
+
+                    CoseSign1Message message = CoseMessage.DecodeSign1(statement.Span);
+                    message.UnprotectedHeaders.Add(new CoseHeaderLabel("registered"), CoseHeaderValue.FromString("receipt"));
+                    return Task.FromResult<ReadOnlyMemory<byte>>(message.Encode());
+                },
+                cancellationToken);
+            this.SignaturePath = configuration["SignatureFile"];
+            return result;
+        }
     }
 
     [TestMethod]

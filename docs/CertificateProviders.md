@@ -307,14 +307,21 @@ with PSS padding or RS512 with PKCS1 padding. A hash not advertised by a provide
 #### Signing and registering with MST through Azure Artifact Signing
 
 The Azure Artifact Signing plugin also provides `aas_sign_mst_register`. This command signs the
-payload with Azure Artifact Signing, sends the original embedded-payload COSE Sign1 statement to the
+payload with Azure Artifact Signing, sends the original COSE Sign1 statement to the
 Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected header `394`, and writes
 the resulting transparent statement. If registration fails, no statement is written. The generic MST
 plugin and its `mst_register` command are unchanged.
 
-The plugin owns the complete sign-and-register workflow. It obtains the Artifact Signing key provider,
-creates the embedded COSE Sign1 statement through the shared CoseSign1 factory, and uses the same
-generic hash, RSA padding, and CBOR-header helpers as other signing commands.
+The host runs the built-in `sign` implementation with all its options, aliases, validation, and defaults.
+The plugin supplies the default Artifact Signing key provider and adds MST registration and receipt
+embedding before the host writes the final signature. CWT options such as `--cwt-sub`, `--cwt-iss`,
+`--cwt-aud`, and `--cwt`, the `--scitt` switch, and integer, string, and CBOR headers work exactly as
+they do with `sign`. Explicit certificate sources and certificate providers are also handled by `sign`.
+
+Like `sign`, the default is a detached payload. Use `--EmbedPayload` (`--ep`) to include the payload.
+Signature output defaults to `<payload-path>.cose`; use `--SignatureFile` (`--sf`, `--sig`, or the
+existing `--signature` alias) to choose a path, or `--PipeOutput` (`--po`) to write the final
+receipt-bearing signature to standard output. The optional JSON registration result remains separate.
 
 ```bash
 CoseSignTool aas_sign_mst_register \
@@ -326,6 +333,8 @@ CoseSignTool aas_sign_mst_register \
   --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
   --payload artifact.bin \
   --signature artifact.cose \
+  --ep \
+  --cwt-sub artifact.release \
   --hash-algorithm SHA384 \
   --rsa-signature-padding PSS \
   --cbor-protected-headers external-signatures=RAECAwQ= \
@@ -340,13 +349,14 @@ CoseSignTool aas_sign_mst_register \
 | `--aas-account-name` | Yes | Azure Artifact Signing account name. |
 | `--aas-cert-profile-name` | Yes | Certificate profile used for signing and proxy authorization. |
 | `--payload` | No | Payload file to sign. Omit this option or use `-` to read binary payload bytes from standard input. |
-| `--signature` | Yes | Output path for the transparent COSE Sign1 statement containing the receipt. |
+| `--signature` | No | Alias for `--SignatureFile`. Defaults to `<payload-path>.cose`; required for standard input unless `--PipeOutput` is used. |
+| `--EmbedPayload`, `--ep` | No | Include the payload in the signed statement. Defaults to false, as with `sign`. |
 | `--hash-algorithm` | No | Generic signing hash: SHA256, SHA384, or SHA512. |
 | `--rsa-signature-padding` | No | Generic RSA padding: PSS or PKCS1. |
 | `--cbor-protected-headers` | No | Generic protected headers whose values are base64-encoded complete CBOR data items. |
 | `--cbor-unprotected-headers` | No | Generic unprotected headers whose values are base64-encoded complete CBOR data items. |
 | `--output` | No | JSON output file containing the transparency receipt. |
-| `--timeout` | No | Combined signing and MST registration timeout in seconds; defaults to 60. |
+| `--timeout` | No | Combined signing and MST registration timeout in seconds; defaults to 60. The inherited `--MaxWaitTime` (`--wait`) also limits signing, as with `sign`. |
 | `--correlation-id` | No | Correlation ID sent to Azure Artifact Signing. |
 | `--aas-exclude-credentials` | No | Credentials excluded from the shared Artifact Signing credential chain. |
 

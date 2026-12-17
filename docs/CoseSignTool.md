@@ -32,10 +32,14 @@ CoseSignTool aas_sign_mst_register --mst-instance-name your-mst \
     --aas-endpoint https://contoso.codesigning.azure.net/ \
     --aas-account-name MyAccount --aas-cert-profile-name MyProfile \
     --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
-    --payload file.txt --signature file.txt.cose \
+    --payload file.txt --signature file.txt.cose --ep --cwt-sub file.release \
     --hash-algorithm SHA384 --rsa-signature-padding PSS \
     --cbor-protected-headers external-signatures=RAECAwQ=
 ```
+
+`aas_sign_mst_register` accepts all `sign` options and defaults, then adds MST registration and
+receipt embedding before writing the final signature. The example uses `--ep` to include the payload;
+without it, the signature is detached, just as with `sign`.
 
 **For Developers:**
 - See [PluginNamingConventions.md](PluginNamingConventions.md) for **naming requirements and auto-packaging**

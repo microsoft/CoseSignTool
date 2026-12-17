@@ -5,14 +5,16 @@ namespace CoseSignTool.AzureArtifactSigning.Plugin.Tests;
 
 using System.Security.Cryptography;
 using System.Security.Cryptography.Cose;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Azure;
 using Azure.ArtifactSigning.MST;
 using Azure.Core;
 using CoseSign1.Abstractions.Interfaces;
 using CoseSign1.Transparent.Extensions;
-using CoseSignTool.Abstractions;
-using CoseSignTool.AzureArtifactSigning.Plugin;
+using CoseSign1.Headers.Extensions;
+using global::CoseSignTool.Abstractions;
+using global::CoseSignTool.AzureArtifactSigning.Plugin;
 using Microsoft.Extensions.Configuration;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
@@ -26,6 +28,81 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
     private const string AasEndpoint = "https://contoso.codesigning.azure.net/";
     private const string ProxyEndpoint = "https://api-canary.northcentralus.codesigning.azure.net/";
     private const string CachedAccessToken = "cached-token.with_base64~characters+/=";
+
+    /// <summary>
+    /// Exercises the real host signing pipeline and plugin registration together, without remote signing.
+    /// </summary>
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void HostPipeline_WithCwtSubject_RegistersSignedStatementAndWritesReceipt(bool embedPayload)
+    {
+        using RSA rsa = RSA.Create(2048);
+        CertificateRequest request = new("CN=SigningPipelineTest", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        string payloadPath = Path.GetTempFileName();
+        string certificatePath = Path.GetTempFileName();
+        string signaturePath = $"{payloadPath}.cose";
+        string outputPath = Path.GetTempFileName();
+        byte[] receipt = new byte[] { 0xD8, 0x63, 0x81, 0x01 };
+        RecordingTransparencyClient client = new(receipt);
+        AzureArtifactSigningSignMstRegisterCommand command = new((_, _) => client);
+        List<string> args = new()
+        {
+            "--payload", payloadPath, "--pfx", certificatePath,
+            "--mst-instance-name", "test-mst", "--proxy-endpoint", ProxyEndpoint,
+            "--aas-endpoint", AasEndpoint, "--aas-account-name", "test-account",
+            "--aas-cert-profile-name", "test-profile", "--aas-access-token", CachedAccessToken,
+            "--cwt-sub", "artifact.release", "--cwt-iss", "did:example:issuer",
+            "--cwt-aud", "audience", "--cwt", "42:custom",
+            "--hash-algorithm", "SHA384", "--output", outputPath,
+        };
+        if (embedPayload)
+        {
+            args.Add("--ep");
+        }
+
+        try
+        {
+            File.WriteAllBytes(payloadPath, "payload"u8.ToArray());
+            File.WriteAllBytes(certificatePath, certificate.Export(X509ContentType.Pkcs12));
+
+            ExitCode result = global::CoseSignTool.CoseSignTool.RunSigningPluginCommand(command, args.ToArray());
+
+            Assert.AreEqual(ExitCode.Success, result);
+            Assert.IsNotNull(client.SubmittedData);
+            CoseSign1Message submitted = CoseMessage.DecodeSign1(client.SubmittedData);
+            Assert.IsFalse(submitted.TryGetReceipts(out _));
+            CoseSign1Message final = CoseMessage.DecodeSign1(File.ReadAllBytes(signaturePath));
+            Assert.IsTrue(final.TryGetCwtClaims(out CoseSign1.Headers.CwtClaims? claims));
+            Assert.AreEqual("artifact.release", claims!.Subject);
+            Assert.AreEqual("did:example:issuer", claims.Issuer);
+            Assert.AreEqual("audience", claims.Audience);
+            Assert.AreEqual("custom", claims.CustomClaims[42]);
+            Assert.IsTrue(final.TryGetReceipts(out List<byte[]>? receipts));
+            CollectionAssert.AreEqual(receipt, receipts!.Single());
+            if (embedPayload)
+            {
+                Assert.IsTrue(final.VerifyEmbedded(rsa));
+            }
+            else
+            {
+                Assert.IsNull(final.Content);
+                Assert.IsTrue(final.VerifyDetached(rsa, File.ReadAllBytes(payloadPath)));
+            }
+
+            using JsonDocument output = JsonDocument.Parse(File.ReadAllText(outputPath));
+            Assert.AreEqual(signaturePath, output.RootElement.GetProperty("SignaturePath").GetString());
+            CollectionAssert.AreEqual(receipt, output.RootElement.GetProperty("TransparencyReceipt").GetBytesFromBase64());
+        }
+        finally
+        {
+            File.Delete(payloadPath);
+            File.Delete(certificatePath);
+            File.Delete(signaturePath);
+            File.Delete(outputPath);
+        }
+    }
 
     /// <summary>
     /// Verifies that the Artifact Signing command plugin owns the combined sign-and-register command.
@@ -73,17 +150,11 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         Assert.IsTrue(command.Options.ContainsKey("aas-endpoint"));
         Assert.IsTrue(command.Options.ContainsKey("aas-account-name"));
         Assert.IsTrue(command.Options.ContainsKey("aas-cert-profile-name"));
-        Assert.IsTrue(command.Options.ContainsKey("payload"));
         Assert.IsTrue(command.Options.ContainsKey("signature"));
         Assert.IsTrue(command.Options.ContainsKey("correlation-id"));
         Assert.IsTrue(command.Options.ContainsKey("aas-exclude-credentials"));
         Assert.IsTrue(command.Options.ContainsKey("aas-access-token"));
-        Assert.IsTrue(command.Options.ContainsKey("ContentType"));
-        Assert.IsTrue(command.Options.ContainsKey("cty"));
-        Assert.IsTrue(command.Options.ContainsKey("hash-algorithm"));
-        Assert.IsTrue(command.Options.ContainsKey("rsa-signature-padding"));
-        Assert.IsTrue(command.Options.ContainsKey("cbor-protected-headers"));
-        Assert.IsTrue(command.Options.ContainsKey("cbor-unprotected-headers"));
+        Assert.IsInstanceOfType<ISigningCommand>(command);
     }
 
     /// <summary>
@@ -111,13 +182,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         RecordingTransparencyClient client = new(receiptBytes, seekableReceipt);
         byte[] statementBuffer = new byte[statementBytes.Length + 2];
         statementBytes.CopyTo(statementBuffer, 1);
-        byte[]? signedPayload = null;
-        string? capturedContentType = null;
-        HashAlgorithmName capturedHashAlgorithm = default;
-        RSASignaturePadding? capturedRsaSignaturePadding = null;
-        ICoseHeaderExtender? capturedHeaderExtender = null;
         TokenCredential? suppliedCredential = useSuppliedCredential ? new Mock<TokenCredential>(MockBehavior.Strict).Object : null;
-        TokenCredential? signingCredential = null;
         TokenCredential? registrationCredential = null;
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, credential) =>
@@ -125,17 +190,13 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
                 registrationCredential = credential;
                 return client;
             },
-            async (payload, _, _, credential, contentType, hashAlgorithm, rsaSignaturePadding, headerExtender, cancellationToken) =>
+            async (provider, processSignatureAsync, cancellationToken) =>
             {
-                using MemoryStream payloadBuffer = new();
-                await payload.CopyToAsync(payloadBuffer, cancellationToken);
-                signedPayload = payloadBuffer.ToArray();
-                capturedContentType = contentType;
-                capturedHashAlgorithm = hashAlgorithm;
-                capturedRsaSignaturePadding = rsaSignaturePadding;
-                capturedHeaderExtender = headerExtender;
-                signingCredential = credential;
-                return statementBuffer.AsMemory(1, statementBytes.Length);
+                Assert.IsNotNull(provider);
+                ReadOnlyMemory<byte> transparentStatement = await processSignatureAsync(
+                    statementBuffer.AsMemory(1, statementBytes.Length), cancellationToken);
+                await File.WriteAllBytesAsync(signaturePath, transparentStatement.ToArray(), cancellationToken);
+                return PluginExitCode.Success;
             });
         IConfigurationRoot configuration = CreateConfiguration(
             payloadPath,
@@ -164,34 +225,24 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
                 : await entryPoint.ExecuteAsync(configuration);
 
             Assert.AreEqual(PluginExitCode.Success, result);
-            Assert.IsNotNull(signingCredential);
-            Assert.AreSame(signingCredential, registrationCredential);
+            Assert.IsNotNull(registrationCredential);
             if (useSuppliedCredential)
             {
-                Assert.AreSame(suppliedCredential, signingCredential);
+                Assert.AreSame(suppliedCredential, registrationCredential);
             }
 
             if (useCachedAccessToken)
             {
                 TokenRequestContext context = new(new[] { "https://example.test/.default" });
-                Assert.AreEqual(CachedAccessToken, signingCredential.GetToken(context, CancellationToken.None).Token);
-                Assert.AreEqual(CachedAccessToken, (await signingCredential.GetTokenAsync(context, CancellationToken.None)).Token);
+                Assert.AreEqual(CachedAccessToken, registrationCredential.GetToken(context, CancellationToken.None).Token);
+                Assert.AreEqual(CachedAccessToken, (await registrationCredential.GetTokenAsync(context, CancellationToken.None)).Token);
             }
 
-            CollectionAssert.AreEqual(payloadBytes, signedPayload);
             CollectionAssert.AreEqual(statementBytes, client.SubmittedData);
             Assert.AreEqual("test-account", client.AccountName);
             Assert.AreEqual("test-profile", client.CertificateProfileName);
             Assert.AreEqual("debugruisuprivatetrust", client.MstInstanceName);
             Assert.AreEqual("test-correlation-id", client.CorrelationId);
-            Assert.AreEqual("application/spdx+json", capturedContentType);
-            Assert.AreEqual(HashAlgorithmName.SHA384, capturedHashAlgorithm);
-            Assert.AreSame(RSASignaturePadding.Pkcs1, capturedRsaSignaturePadding);
-
-            CoseHeaderMap protectedHeaders = capturedHeaderExtender!.ExtendProtectedHeaders(new CoseHeaderMap());
-            CollectionAssert.AreEqual(
-                new byte[] { 0x44, 0x01, 0x02, 0x03, 0x04 },
-                protectedHeaders[new CoseHeaderLabel("external-signatures")].EncodedValue.ToArray());
 
             byte[] transparentStatementBytes = await File.ReadAllBytesAsync(signaturePath);
             CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(transparentStatementBytes);
@@ -312,7 +363,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
             new RequestFailedException(500, "Registration failed.", "InternalServerError", null));
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => client,
-            (_, _, _, _, _, _, _, _, _) => Task.FromResult<ReadOnlyMemory<byte>>(statementBytes));
+            CreateSigningHandler(statementBytes, signaturePath));
         IConfigurationRoot configuration = CreateConfiguration(payloadPath, signaturePath);
 
         try
@@ -343,7 +394,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         RecordingTransparencyClient client = new(Array.Empty<byte>());
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => client,
-            (_, _, _, _, _, _, _, _, _) => throw new InvalidOperationException("Signing failed."));
+            (_, _, _) => throw new InvalidOperationException("Signing failed."));
         IConfigurationRoot configuration = CreateConfiguration(payloadPath, signaturePath);
 
         try
@@ -373,7 +424,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         string signaturePath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => throw new InvalidOperationException("Client construction failed."),
-            (_, _, _, _, _, _, _, _, _) => throw new AssertFailedException("Signing should not start."));
+            (_, _, _) => throw new AssertFailedException("Signing should not start."));
 
         try
         {
@@ -390,12 +441,12 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
     }
 
     /// <summary>
-    /// Verifies that an omitted payload path or dash reads binary standard input without a payload file.
+    /// Verifies payload input is delegated to the host, including standard input.
     /// </summary>
     [DataTestMethod]
     [DataRow(null)]
     [DataRow("-")]
-    public async Task ExecuteAsync_WithStandardInput_SignsAndRegistersPayload(string? payloadPath)
+    public async Task ExecuteAsync_WithStandardInput_DelegatesSigningToHost(string? payloadPath)
     {
         byte[] payloadBytes = new byte[] { 0x00, 0xFF, 0x80, 0x0A };
         byte[] receiptBytes = new byte[] { 0xD8, 0x63, 0x81, 0x01 };
@@ -406,14 +457,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         RecordingTransparencyClient client = new(receiptBytes);
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => client,
-            async (payload, _, _, _, _, _, _, _, cancellationToken) =>
-            {
-                using MemoryStream buffer = new();
-                await payload.CopyToAsync(buffer, cancellationToken);
-                CollectionAssert.AreEqual(payloadBytes, buffer.ToArray());
-                return statementBytes;
-            },
-            () => new MemoryStream(payloadBytes, writable: false));
+            CreateSigningHandler(statementBytes, signaturePath));
 
         try
         {
@@ -444,7 +488,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         RecordingTransparencyClient client = new(Array.Empty<byte>(), seekableReceipt);
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => client,
-            (_, _, _, _, _, _, _, _, _) => Task.FromResult<ReadOnlyMemory<byte>>(Array.Empty<byte>()));
+            CreateSigningHandler(Array.Empty<byte>(), signaturePath));
 
         try
         {
@@ -469,10 +513,10 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         bool signingStarted = false;
         AzureArtifactSigningSignMstRegisterCommand command = new(
             (_, _) => throw new AssertFailedException("Client should not be created."),
-            (_, _, _, _, _, _, _, _, _) =>
+            (_, _, _) =>
             {
                 signingStarted = true;
-                return Task.FromResult<ReadOnlyMemory<byte>>(Array.Empty<byte>());
+                return Task.FromResult(PluginExitCode.Success);
             });
         IConfigurationRoot configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -580,14 +624,17 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
     }
 
     /// <summary>
-    /// Verifies invalid signing algorithms are rejected before signing or registration starts.
+    /// Verifies failures from the host signing pipeline are preserved without attempting registration.
     /// </summary>
     [TestMethod]
-    public async Task ExecuteAsync_WithInvalidHashAlgorithm_ReturnsInvalidArgumentValue()
+    public async Task ExecuteAsync_WhenHostRejectsSigningArguments_PreservesExitCode()
     {
         string payloadPath = Path.GetTempFileName();
         string signaturePath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
-        AzureArtifactSigningSignMstRegisterCommand command = CreateCommandThatMustNotRun();
+        RecordingTransparencyClient client = new(Array.Empty<byte>());
+        AzureArtifactSigningSignMstRegisterCommand command = new(
+            (_, _) => client,
+            (_, _, _) => Task.FromResult(PluginExitCode.InvalidArgumentValue));
         IConfigurationRoot configuration = CreateConfiguration(payloadPath, signaturePath, hashAlgorithm: "MD5");
 
         try
@@ -597,6 +644,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
             PluginExitCode result = await command.ExecuteAsync(configuration);
 
             Assert.AreEqual(PluginExitCode.InvalidArgumentValue, result);
+            Assert.IsNull(client.SubmittedData);
             Assert.IsFalse(File.Exists(signaturePath));
         }
         finally
@@ -610,7 +658,17 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
     {
         return new AzureArtifactSigningSignMstRegisterCommand(
             (_, _) => throw new AssertFailedException("Client should not be created."),
-            (_, _, _, _, _, _, _, _, _) => throw new AssertFailedException("Signing should not start."));
+            (_, _, _) => throw new AssertFailedException("Signing should not start."));
+    }
+
+    private static SignCommandHandler CreateSigningHandler(byte[] statement, string signaturePath)
+    {
+        return async (_, processSignatureAsync, cancellationToken) =>
+        {
+            ReadOnlyMemory<byte> transparentStatement = await processSignatureAsync(statement, cancellationToken);
+            await File.WriteAllBytesAsync(signaturePath, transparentStatement.ToArray(), cancellationToken);
+            return PluginExitCode.Success;
+        };
     }
 
     private static IConfigurationRoot CreateConfiguration(
@@ -635,8 +693,8 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
                 ["aas-endpoint"] = aasEndpoint,
                 ["aas-account-name"] = "test-account",
                 ["aas-cert-profile-name"] = "test-profile",
-                ["payload"] = payloadPath,
-                ["signature"] = signaturePath,
+                ["PayloadFile"] = payloadPath,
+                ["SignatureFile"] = signaturePath,
                 ["output"] = outputPath,
                 ["correlation-id"] = correlationId,
                 ["timeout"] = timeout,

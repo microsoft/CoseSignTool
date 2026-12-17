@@ -106,6 +106,12 @@ public class ValidateCommand : CoseCommand
         ApplyOptions(provider);
     }
 
+    /// <inheritdoc/>
+    protected override ExitCode Fail(ExitCode errorCode, Exception? ex, string? message = null)
+    {
+        return CoseSignTool.Fail(errorCode, ex, message);
+    }
+
     /// <summary>
     /// Validates a Cose signed file.
     /// </summary>

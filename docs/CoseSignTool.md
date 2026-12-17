@@ -37,8 +37,8 @@ CoseSignTool aas_sign_mst_register --mst-instance-name your-mst \
     --cbor-protected-headers external-signatures=RAECAwQ=
 ```
 
-`aas_sign_mst_register` accepts all `sign` options and defaults, then adds MST registration and
-receipt embedding before writing the final signature. The example uses `--ep` to include the payload;
+`aas_sign_mst_register` inherits the same shared signing base as `sign`, then adds MST registration
+and receipt embedding before writing the final signature. The example uses `--ep` to include the payload;
 without it, the signature is detached, just as with `sign`.
 
 **For Developers:**

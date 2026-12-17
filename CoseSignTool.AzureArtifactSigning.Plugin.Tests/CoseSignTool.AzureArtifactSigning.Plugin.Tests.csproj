@@ -34,7 +34,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\CoseSignTool\CoseSignTool.csproj" AdditionalProperties="NoPlugins=true" />
     <ProjectReference Include="..\CoseSign1.Transparent\CoseSign1.Transparent.csproj" />
     <ProjectReference Include="..\CoseSignTool.Abstractions\CoseSignTool.Abstractions.csproj" />
     <ProjectReference Include="..\CoseSignTool.AzureArtifactSigning.Plugin\CoseSignTool.AzureArtifactSigning.Plugin.csproj" />

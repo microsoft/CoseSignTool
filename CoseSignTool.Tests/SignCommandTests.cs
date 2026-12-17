@@ -73,7 +73,7 @@ public class SignCommandTests
 
         try
         {
-            ExitCode result = CoseSignTool.RunSigningPluginCommand(command, args.ToArray());
+            ExitCode result = command.RunWithArguments(args.ToArray());
 
             result.Should().Be(ExitCode.Success);
             CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signaturePath));
@@ -120,14 +120,13 @@ public class SignCommandTests
         RecordingSigningCommand command = new(SelfSignedCert);
         try
         {
-            ExitCode result = CoseSignTool.RunSigningPluginCommand(
-                command, ["--PayloadFile", payloadPath, "--scitt", "false"]);
+            ExitCode result = command.RunWithArguments(["--PayloadFile", payloadPath, "--scitt", "false"]);
 
             result.Should().Be(ExitCode.Success);
             CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signaturePath));
             message.Content.Should().BeNull();
             message.TryGetCwtClaims(out _).Should().BeFalse();
-            command.SignaturePath.Should().Be(signaturePath);
+            command.SignatureFile!.FullName.Should().Be(signaturePath);
             message.UnprotectedHeaders[new CoseHeaderLabel("registered")].GetValueAsString().Should().Be("receipt");
         }
         finally
@@ -144,7 +143,7 @@ public class SignCommandTests
     {
         RecordingSigningCommand command = new(SelfSignedCert);
 
-        ExitCode result = CoseSignTool.RunSigningPluginCommand(command, [option, value]);
+        ExitCode result = command.RunWithArguments([option, value]);
 
         result.Should().Be(ExitCode.InvalidArgumentValue);
         command.SubmittedStatement.Should().BeNull();
@@ -158,7 +157,7 @@ public class SignCommandTests
         RecordingSigningCommand command = new(SelfSignedCert) { FailRegistration = true };
         try
         {
-            ExitCode result = CoseSignTool.RunSigningPluginCommand(command, ["--p", payloadPath]);
+            ExitCode result = command.RunWithArguments(["--p", payloadPath]);
 
             result.Should().Be(ExitCode.UnknownError);
             command.SubmittedStatement.Should().NotBeNull();
@@ -171,51 +170,47 @@ public class SignCommandTests
         }
     }
 
-    private sealed class RecordingSigningCommand(X509Certificate2 certificate) : PluginCommandBase, ISigningCommand
+    private sealed class RecordingSigningCommand(X509Certificate2 certificate) : SignCommandBase
     {
-        public override string Name => "test_sign_register";
-
-        public override string Description => "Registers a signed statement for testing.";
-
-        public override string Usage => Name;
-
-        public override IDictionary<string, string> Options => new Dictionary<string, string>();
-
         public byte[]? SubmittedStatement { get; private set; }
-
-        public string? SignaturePath { get; private set; }
 
         public bool FailRegistration { get; init; }
 
-        public override Task<PluginExitCode> ExecuteAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
+        public ExitCode RunWithArguments(string[] args)
         {
-            throw new AssertFailedException("Signing plugins must receive the host signing pipeline.");
+            try
+            {
+                Microsoft.Extensions.Configuration.CommandLine.CommandLineConfigurationProvider provider =
+                    CoseCommand.LoadCommandLineArgs(args, Options, out string? badArg)!;
+                badArg.Should().BeNull();
+                this.ApplyOptions(provider);
+                return this.Run();
+            }
+            catch (InvalidOperationException)
+            {
+                return ExitCode.InvalidArgumentValue;
+            }
         }
 
-        public async Task<PluginExitCode> ExecuteAsync(
-            IConfiguration configuration,
-            SignCommandHandler signAsync,
-            CancellationToken cancellationToken = default)
+        protected override ICoseSigningKeyProvider LoadDefaultSigningKeyProvider()
         {
-            ICoseSigningKeyProvider provider = new CoseSign1.Certificates.Local.X509Certificate2CoseSigningKeyProvider(
+            return new CoseSign1.Certificates.Local.X509Certificate2CoseSigningKeyProvider(
                 signingCertificate: certificate);
-            PluginExitCode result = await signAsync(
-                provider,
-                (statement, _) =>
-                {
-                    this.SubmittedStatement = statement.ToArray();
-                    if (this.FailRegistration)
-                    {
-                        throw new InvalidOperationException("Registration failed.");
-                    }
+        }
 
-                    CoseSign1Message message = CoseMessage.DecodeSign1(statement.Span);
-                    message.UnprotectedHeaders.Add(new CoseHeaderLabel("registered"), CoseHeaderValue.FromString("receipt"));
-                    return Task.FromResult<ReadOnlyMemory<byte>>(message.Encode());
-                },
-                cancellationToken);
-            this.SignaturePath = configuration["SignatureFile"];
-            return result;
+        protected override Task<ReadOnlyMemory<byte>> ProcessSignatureAsync(
+            ReadOnlyMemory<byte> statement,
+            CancellationToken cancellationToken)
+        {
+            this.SubmittedStatement = statement.ToArray();
+            if (this.FailRegistration)
+            {
+                throw new InvalidOperationException("Registration failed.");
+            }
+
+            CoseSign1Message message = CoseMessage.DecodeSign1(statement.Span);
+            message.UnprotectedHeaders.Add(new CoseHeaderLabel("registered"), CoseHeaderValue.FromString("receipt"));
+            return Task.FromResult<ReadOnlyMemory<byte>>(message.Encode());
         }
     }
 
@@ -937,21 +932,21 @@ public class SignCommandTests
         try
         {
             // Act & Assert - Test root -> intermediate relationship
-            bool rootIsIssuerOfIntermediate = (bool)typeof(SignCommand)
+            bool rootIsIssuerOfIntermediate = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [rootCert, intermediateCert])!;
 
             rootIsIssuerOfIntermediate.Should().BeTrue("Root certificate should be issuer of intermediate certificate");
 
             // Act & Assert - Test intermediate -> leaf relationship
-            bool intermediateIsIssuerOfLeaf = (bool)typeof(SignCommand)
+            bool intermediateIsIssuerOfLeaf = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [intermediateCert, leafCert])!;
 
             intermediateIsIssuerOfLeaf.Should().BeTrue("Intermediate certificate should be issuer of leaf certificate");
 
             // Act & Assert - Test invalid relationship (leaf should not be issuer of root)
-            bool leafIsIssuerOfRoot = (bool)typeof(SignCommand)
+            bool leafIsIssuerOfRoot = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [leafCert, rootCert])!;
 
@@ -975,7 +970,7 @@ public class SignCommandTests
         try
         {
             // Act
-            bool result = (bool)typeof(SignCommand)
+            bool result = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [selfSignedCert, selfSignedCert])!;
 
@@ -998,7 +993,7 @@ public class SignCommandTests
         try
         {
             // Act
-            bool result = (bool)typeof(SignCommand)
+            bool result = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [cert1, cert2])!;
 
@@ -1022,7 +1017,7 @@ public class SignCommandTests
         try
         {
             // Act - Try to use certificate from chain 1 as issuer of certificate from chain 2
-            bool result = (bool)typeof(SignCommand)
+            bool result = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [certChain1[0], certChain2[1]])!;
 
@@ -1057,7 +1052,7 @@ public class SignCommandTests
         try
         {
             // Act
-            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommand)
+            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommandBase)
                 .GetMethod("BuildCertificateChain", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [shuffledCollection, null])!;
 
@@ -1069,12 +1064,12 @@ public class SignCommandTests
             result[0].Subject.Should().Be(originalChain[2].Subject, "First certificate should be the leaf");
             
             // Verify the chain order: leaf -> intermediate -> root
-            bool leafToIntermediateRelation = (bool)typeof(SignCommand)
+            bool leafToIntermediateRelation = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [result[1], result[0]])!;
             leafToIntermediateRelation.Should().BeTrue("Second certificate should be issuer of first (leaf)");
 
-            bool intermediateToRootRelation = (bool)typeof(SignCommand)
+            bool intermediateToRootRelation = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [result[2], result[1]])!;
             intermediateToRootRelation.Should().BeTrue("Third certificate should be issuer of second (intermediate)");
@@ -1105,7 +1100,7 @@ public class SignCommandTests
         try
         {
             // Act
-            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommand)
+            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommandBase)
                 .GetMethod("BuildCertificateChain", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [collection, targetThumbprint])!;
 
@@ -1139,7 +1134,7 @@ public class SignCommandTests
         try
         {
             // Act
-            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommand)
+            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommandBase)
                 .GetMethod("BuildCertificateChain", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [collection, invalidThumbprint])!;
 
@@ -1166,7 +1161,7 @@ public class SignCommandTests
         try
         {
             // Act
-            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommand)
+            List<X509Certificate2> result = (List<X509Certificate2>)typeof(SignCommandBase)
                 .GetMethod("BuildCertificateChain", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [collection, null])!;
 
@@ -1192,7 +1187,7 @@ public class SignCommandTests
         try
         {
             // Act
-            bool result = (bool)typeof(SignCommand)
+            bool result = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuerOfAnyCertificate", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [rootCert, certList])!;
 
@@ -1219,7 +1214,7 @@ public class SignCommandTests
         try
         {
             // Act
-            bool result = (bool)typeof(SignCommand)
+            bool result = (bool)typeof(SignCommandBase)
                 .GetMethod("IsIssuerOfAnyCertificate", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [leafCert, certList])!;
 
@@ -1246,7 +1241,7 @@ public class SignCommandTests
         try
         {
             // Act
-            X509Certificate2 result = (X509Certificate2?)typeof(SignCommand)
+            X509Certificate2 result = (X509Certificate2?)typeof(SignCommandBase)
                 .GetMethod("FindIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [leafCert, candidates])!;
 
@@ -1274,7 +1269,7 @@ public class SignCommandTests
         try
         {
             // Act
-            X509Certificate2 result = (X509Certificate2?)typeof(SignCommand)
+            X509Certificate2 result = (X509Certificate2?)typeof(SignCommandBase)
                 .GetMethod("FindIssuer", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [cert1, candidates])!;
 

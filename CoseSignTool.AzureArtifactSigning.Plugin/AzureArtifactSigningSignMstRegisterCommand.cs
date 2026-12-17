@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// Azure.Core 1.60.0 introduced its own AuthenticationFailedException, which collides with the
-// Azure.Identity type. Alias Azure.Identity so the command catches the credential-chain exception.
 extern alias IdentityAlias;
 
 namespace CoseSignTool.AzureArtifactSigning.Plugin;
@@ -20,18 +18,19 @@ using Microsoft.Extensions.Configuration;
 using AuthenticationFailedException = IdentityAlias::Azure.Identity.AuthenticationFailedException;
 
 /// <summary>
-/// Signs a payload with Azure Artifact Signing and registers the generated COSE Sign1 statement
-/// with Microsoft Signing Transparency through the Azure Artifact Signing proxy.
+/// Extends the shared signer with registration through the Artifact Signing MST proxy.
 /// </summary>
-public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase, ISigningCommand
+public class AzureArtifactSigningSignMstRegisterCommand : SignCommandBase, IPluginCommand
 {
     private static readonly JsonSerializerOptions ResultJsonOptions = new() { WriteIndented = true };
-
     private readonly Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory;
-    private readonly SignCommandHandler? signAsync;
+    private IConfiguration? configuration;
+    private TokenCredential? credential;
+    private TransparencyClient? transparencyClient;
+    private byte[]? receipt;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="AzureArtifactSigningSignMstRegisterCommand"/> class.
+    /// Initializes a combined signing and MST registration command.
     /// </summary>
     public AzureArtifactSigningSignMstRegisterCommand()
         : this(CreateTransparencyClient)
@@ -39,192 +38,133 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     }
 
     internal AzureArtifactSigningSignMstRegisterCommand(
-        Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory,
-        SignCommandHandler? signAsync = null)
+        Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory)
     {
         this.transparencyClientFactory = transparencyClientFactory
             ?? throw new ArgumentNullException(nameof(transparencyClientFactory));
-        this.signAsync = signAsync;
     }
 
     /// <inheritdoc/>
-    public override string Name => "aas_sign_mst_register";
+    public string Name => "aas_sign_mst_register";
 
     /// <inheritdoc/>
-    public override string Description =>
+    public string Description =>
         "Signs a payload with Azure Artifact Signing and registers the generated COSE statement with MST.";
 
     /// <inheritdoc/>
-    public override string Usage =>
+    public new string Usage =>
         "CoseSignTool aas_sign_mst_register --mst-instance-name <name> --proxy-endpoint <aas-proxy-url> " +
         "--aas-endpoint <aas-signing-url> --aas-account-name <name> --aas-cert-profile-name <name> " +
-        "[all sign options] [--signature <statement-output-file>] [--output <result-file>] " +
-        "[--timeout <seconds>] [--correlation-id <id>] [--aas-access-token <token>] [--aas-exclude-credentials <names>]. " +
-        "Signing inputs and defaults are identical to sign; the final signature includes the MST receipt.";
+        "[all sign options] [--output <result-file>] [--timeout <seconds>] [--correlation-id <id>]" +
+        Environment.NewLine + SignCommandBase.Usage;
 
     /// <inheritdoc/>
-    public override IDictionary<string, string> Options
+    public new IDictionary<string, string> Options
     {
         get
         {
-            Dictionary<string, string> options = new(StringComparer.OrdinalIgnoreCase)
+            Dictionary<string, string> options = SignCommandBase.Options.ToDictionary(
+                option => option.Key[2..],
+                option => $"Signing option: {option.Value}",
+                StringComparer.OrdinalIgnoreCase);
+            AzureArtifactSigningCertificateProviderPlugin provider = new();
+            foreach (KeyValuePair<string, string> option in provider.GetProviderOptions())
             {
-                ["mst-instance-name"] = "Microsoft Signing Transparency instance name (required)",
-                ["proxy-endpoint"] = "Azure Artifact Signing MST proxy endpoint URL (required)",
-                ["aas-endpoint"] = "Azure Artifact Signing endpoint URL used to sign the payload (required)",
-                ["aas-account-name"] = "Azure Artifact Signing account name (required)",
-                ["aas-cert-profile-name"] = "Azure Artifact Signing certificate profile name (required)",
-                ["signature"] = "Alias for sign's --SignatureFile; writes the final receipt-bearing signature",
-                ["output"] = "Optional path for the JSON registration result",
-                ["timeout"] = "Combined signing and MST registration timeout in seconds (default: 60)",
-                ["correlation-id"] = "Optional correlation ID sent to Azure Artifact Signing",
-                [AzureArtifactSigningCertificateProviderPlugin.AccessTokenKey] = "Optional already-acquired Artifact Signing bearer token (caller manages renewal)",
-                ["aas-exclude-credentials"] = "Comma-separated DefaultAzureCredential implementations to exclude",
-            };
+                options.TryAdd(option.Key[2..], $"Artifact Signing option: {option.Value}");
+            }
 
+            options["mst-instance-name"] = "Microsoft Signing Transparency instance name (required)";
+            options["proxy-endpoint"] = "Azure Artifact Signing MST proxy endpoint URL (required)";
+            options["output"] = "Optional path for the JSON registration result";
+            options["timeout"] = "Combined signing and MST registration timeout in seconds (default: 60)";
+            options["correlation-id"] = "Optional correlation ID sent to Azure Artifact Signing";
             return options;
         }
     }
 
     /// <inheritdoc/>
-    public override Task<PluginExitCode> ExecuteAsync(
-        IConfiguration configuration,
-        CancellationToken cancellationToken = default)
+    public IReadOnlyCollection<string> BooleanOptions => SigningBooleanOptions;
+
+    /// <summary>
+    /// Gets the command logger.
+    /// </summary>
+    protected IPluginLogger Logger { get; private set; } = new ConsolePluginLogger();
+
+    /// <inheritdoc/>
+    public void SetLogger(IPluginLogger logger)
     {
-        return this.ExecuteAsync(configuration, credential: null, this.signAsync, cancellationToken);
+        this.Logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
     /// <inheritdoc/>
     public Task<PluginExitCode> ExecuteAsync(
         IConfiguration configuration,
-        SignCommandHandler signAsync,
         CancellationToken cancellationToken = default)
     {
-        return this.ExecuteAsync(configuration, credential: null, signAsync, cancellationToken);
+        return this.ExecuteAsync(configuration, credential: null, cancellationToken);
     }
 
     /// <summary>
     /// Signs and registers a payload using a caller-supplied credential when available.
     /// </summary>
-    /// <param name="configuration">The signing and MST registration configuration.</param>
-    /// <param name="credential">
-    /// An existing credential shared by the signing and MST clients. If null, uses the configured access token
-    /// when supplied, otherwise creates one DefaultAzureCredential using the configured exclusions.
-    /// Exclusions apply only to the default credential.
-    /// SDK clients may still request tokens; token caching and refresh remain the credential's responsibility.
-    /// </param>
-    /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <param name="configuration">Signing and registration options.</param>
+    /// <param name="credential">Credential shared by Artifact Signing and MST, or null to use configured authentication.</param>
+    /// <param name="cancellationToken">Token to cancel the combined operation.</param>
     /// <returns>The command exit code.</returns>
-    public Task<PluginExitCode> ExecuteAsync(
+    public async Task<PluginExitCode> ExecuteAsync(
         IConfiguration configuration,
         TokenCredential? credential,
         CancellationToken cancellationToken = default)
     {
-        return this.ExecuteAsync(configuration, credential, this.signAsync, cancellationToken);
-    }
-
-    private async Task<PluginExitCode> ExecuteAsync(
-        IConfiguration configuration,
-        TokenCredential? credential,
-        SignCommandHandler? signAsync,
-        CancellationToken cancellationToken)
-    {
         try
         {
+            try
+            {
+                this.ApplyConfiguration(configuration);
+            }
+            catch (InvalidOperationException ex)
+            {
+                this.Logger.LogError(ex.Message);
+                return PluginExitCode.InvalidArgumentValue;
+            }
+
+            if (this.PipeOutput)
+            {
+                this.Logger = new ConsolePluginLogger(LogLevel.Quiet);
+            }
+
             string mstInstanceName = GetRequiredNonWhitespaceValue(configuration, "mst-instance-name");
             string proxyEndpoint = GetRequiredNonWhitespaceValue(configuration, "proxy-endpoint");
             string aasEndpoint = GetRequiredNonWhitespaceValue(configuration, "aas-endpoint");
             string accountName = GetRequiredNonWhitespaceValue(configuration, "aas-account-name");
             string certificateProfileName = GetRequiredNonWhitespaceValue(configuration, "aas-cert-profile-name");
-            string? outputPath = GetOptionalValue(configuration, "output");
-            string? correlationId = GetOptionalValue(configuration, "correlation-id");
-
-            if (!TryCreateHttpsEndpoint(proxyEndpoint, out Uri? proxyEndpointUri))
+            string? outputPath = configuration["output"];
+            if (!TryCreateHttpsEndpoint(proxyEndpoint, out Uri? proxyEndpointUri)
+                || !TryCreateHttpsEndpoint(aasEndpoint, out _))
             {
-                Logger.LogError("The Azure Artifact Signing proxy endpoint must be an absolute HTTPS URL.");
+                this.Logger.LogError("Artifact Signing and proxy endpoints must be absolute HTTPS URLs.");
                 return PluginExitCode.InvalidArgumentValue;
             }
 
-            if (!TryCreateHttpsEndpoint(aasEndpoint, out Uri? aasEndpointUri))
+            if (!int.TryParse(configuration["timeout"] ?? "60", out int timeoutSeconds) || timeoutSeconds <= 0)
             {
-                Logger.LogError("The Azure Artifact Signing endpoint must be an absolute HTTPS URL.");
+                this.Logger.LogError("Invalid timeout value. Must be a positive integer.");
                 return PluginExitCode.InvalidArgumentValue;
             }
 
-            if (!TryGetTimeout(configuration, out int timeoutSeconds))
-            {
-                Logger.LogError("Invalid timeout value. Must be a positive integer.");
-                return PluginExitCode.InvalidArgumentValue;
-            }
-
-            // Validate authentication settings before signing; credential construction does not acquire a token.
-            // Credential-chain behavior: https://learn.microsoft.com/en-us/dotnet/api/azure.identity.defaultazurecredential?view=azure-dotnet
-            credential ??= AzureArtifactSigningCertificateProviderPlugin.CreateCredential(configuration, Logger);
-
-            if (signAsync is null)
-            {
-                throw new InvalidOperationException("This operation requires the host's sign command pipeline.");
-            }
-
+            this.configuration = configuration;
+            this.credential = credential ?? AzureArtifactSigningCertificateProviderPlugin.CreateCredential(configuration, this.Logger);
+            this.transparencyClient = this.transparencyClientFactory(proxyEndpointUri!, this.credential);
+            this.receipt = null;
             using CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(timeoutSeconds));
             using CancellationTokenSource linkedCts =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
-            TransparencyClient client = this.transparencyClientFactory(proxyEndpointUri!, credential);
-
-            Logger.LogInformation("Signing payload and registering with MST through Azure Artifact Signing...");
-            Logger.LogVerbose($"  Signing endpoint: {aasEndpointUri}");
-            Logger.LogVerbose($"  Account: {accountName}");
-            Logger.LogVerbose($"  Certificate profile: {certificateProfileName}");
-            AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
-            ICoseSigningKeyProvider signingKeyProvider = providerPlugin.CreateProvider(configuration, Logger, credential);
-            byte[] receipt = Array.Empty<byte>();
-            PluginExitCode exitCode = await signAsync(
-                signingKeyProvider,
-                async (statement, token) =>
-                {
-                    Logger.LogInformation("Registering the generated COSE statement with MST through Azure Artifact Signing...");
-                    using Stream statementStream = BinaryData.FromBytes(statement).ToStream();
-                    Response<Stream> response = await client.RegisterTransparencyAsync(
-                        accountName,
-                        certificateProfileName,
-                        mstInstanceName,
-                        statementStream,
-                        correlationId,
-                        token).ConfigureAwait(false);
-
-                    await using (Stream receiptStream = response.Value)
-                    {
-                        if (receiptStream.CanSeek)
-                        {
-                            receipt = new byte[checked((int)(receiptStream.Length - receiptStream.Position))];
-                            await receiptStream.ReadExactlyAsync(receipt, token).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            // The embedding API needs an exact byte[]; buffer only when the length is unknown.
-                            using MemoryStream receiptBuffer = new();
-                            await receiptStream.CopyToAsync(receiptBuffer, token).ConfigureAwait(false);
-                            receipt = receiptBuffer.ToArray();
-                        }
-                    }
-
-                    if (receipt.Length == 0)
-                    {
-                        throw new InvalidOperationException("Azure Artifact Signing returned an empty transparency receipt.");
-                    }
-
-                    CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(statement.Span);
-                    transparentStatement.AddReceipts(new List<byte[]> { receipt });
-                    return transparentStatement.Encode();
-                },
-                linkedCts.Token).ConfigureAwait(false);
-            if (exitCode != PluginExitCode.Success)
+            PluginExitCode signingResult = this.RunAsPlugin(linkedCts.Token);
+            if (signingResult != PluginExitCode.Success)
             {
-                return exitCode;
+                return signingResult;
             }
-
-            Logger.LogInformation("Signing and registration through Azure Artifact Signing completed successfully.");
 
             if (!string.IsNullOrWhiteSpace(outputPath))
             {
@@ -233,80 +173,154 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                     AccountName = accountName,
                     CertificateProfileName = certificateProfileName,
                     MstInstanceName = mstInstanceName,
-                    PayloadPath = configuration["PayloadFile"],
-                    SignaturePath = configuration["SignatureFile"],
+                    PayloadPath = this.PayloadFile?.FullName,
+                    SignaturePath = this.PipeOutput ? null : this.SignatureFile?.FullName,
                     RegistrationTime = DateTime.UtcNow,
-                    TransparencyReceipt = receipt,
+                    TransparencyReceipt = this.receipt,
                 };
-
-                await using (FileStream resultStream = new(
+                await using FileStream resultStream = new(
                     outputPath,
-                    new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Options = FileOptions.Asynchronous }))
-                {
-                    await JsonSerializer.SerializeAsync(resultStream, result, ResultJsonOptions, linkedCts.Token).ConfigureAwait(false);
-                }
-
-                Logger.LogInformation($"Result written to: {outputPath}");
+                    new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Options = FileOptions.Asynchronous });
+                await JsonSerializer.SerializeAsync(resultStream, result, ResultJsonOptions, linkedCts.Token).ConfigureAwait(false);
+                this.Logger.LogInformation($"Result written to: {outputPath}");
             }
 
+            this.Logger.LogInformation("Signing and registration through Azure Artifact Signing completed successfully.");
             return PluginExitCode.Success;
         }
         catch (ArgumentNullException ex)
         {
-            Logger.LogError($"Missing required argument - {ex.ParamName}");
+            this.Logger.LogError($"Missing required argument - {ex.ParamName}");
             return PluginExitCode.MissingRequiredOption;
         }
         catch (ArgumentException ex)
         {
-            Logger.LogError(ex.Message);
+            this.Logger.LogException(ex);
             return PluginExitCode.InvalidArgumentValue;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            Logger.LogError("Operation was cancelled.");
+            this.Logger.LogError("Operation was cancelled.");
             return PluginExitCode.UnknownError;
         }
         catch (OperationCanceledException)
         {
-            Logger.LogError($"Operation timed out after {GetOptionalValue(configuration, "timeout", "60")} seconds.");
+            this.Logger.LogError($"Operation timed out after {configuration["timeout"] ?? "60"} seconds.");
             return PluginExitCode.UnknownError;
         }
         catch (RequestFailedException ex)
         {
-            Logger.LogError($"Azure Artifact Signing operation failed: HTTP {ex.Status}, {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex, $"Azure Artifact Signing operation failed: HTTP {ex.Status}");
             return PluginExitCode.UnknownError;
         }
         catch (AuthenticationFailedException ex)
         {
-            Logger.LogError($"Failed to authenticate to Azure Artifact Signing: {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex, "Failed to authenticate to Azure Artifact Signing.");
             return PluginExitCode.UnknownError;
         }
         catch (InvalidOperationException ex)
         {
-            Logger.LogError($"Azure Artifact Signing failed: {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex);
             return PluginExitCode.UnknownError;
         }
         catch (CoseSign1Exception ex)
         {
-            Logger.LogError($"Failed to create the COSE Sign1 statement: {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex);
             return PluginExitCode.UnknownError;
+        }
+        catch (FileNotFoundException ex)
+        {
+            this.Logger.LogException(ex);
+            return PluginExitCode.UserSpecifiedFileNotFound;
         }
         catch (UnauthorizedAccessException ex)
         {
-            Logger.LogError($"File access failed: {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex);
             return PluginExitCode.UnknownError;
         }
         catch (IOException ex)
         {
-            Logger.LogError($"File operation failed: {ex.Message}");
-            Logger.LogException(ex);
+            this.Logger.LogException(ex);
             return PluginExitCode.UnknownError;
         }
+    }
+
+    /// <inheritdoc/>
+    protected override ICoseSigningKeyProvider LoadDefaultSigningKeyProvider()
+    {
+        if (!string.IsNullOrWhiteSpace(this.PfxCertificate)
+            || !string.IsNullOrWhiteSpace(this.PemCertificate)
+            || !string.IsNullOrWhiteSpace(this.Thumbprint))
+        {
+            return base.LoadDefaultSigningKeyProvider();
+        }
+
+        IConfiguration configuration = this.configuration
+            ?? throw new InvalidOperationException("The signing command has not been configured.");
+        AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
+        return providerPlugin.CreateProvider(configuration, this.Logger, this.credential);
+    }
+
+    /// <inheritdoc/>
+    protected override async Task<ReadOnlyMemory<byte>> ProcessSignatureAsync(
+        ReadOnlyMemory<byte> statement,
+        CancellationToken cancellationToken)
+    {
+        IConfiguration configuration = this.configuration
+            ?? throw new InvalidOperationException("The signing command has not been configured.");
+        TransparencyClient client = this.transparencyClient
+            ?? throw new InvalidOperationException("The MST client has not been initialized.");
+        this.Logger.LogInformation("Registering the generated COSE statement with MST through Azure Artifact Signing...");
+        using Stream statementStream = BinaryData.FromBytes(statement).ToStream();
+        Response<Stream> response = await client.RegisterTransparencyAsync(
+            GetRequiredNonWhitespaceValue(configuration, "aas-account-name"),
+            GetRequiredNonWhitespaceValue(configuration, "aas-cert-profile-name"),
+            GetRequiredNonWhitespaceValue(configuration, "mst-instance-name"),
+            statementStream,
+            configuration["correlation-id"],
+            cancellationToken).ConfigureAwait(false);
+
+        byte[] receipt;
+        await using (Stream receiptStream = response.Value)
+        {
+            if (receiptStream.CanSeek)
+            {
+                receipt = new byte[checked((int)(receiptStream.Length - receiptStream.Position))];
+                await receiptStream.ReadExactlyAsync(receipt, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                using MemoryStream receiptBuffer = new();
+                await receiptStream.CopyToAsync(receiptBuffer, cancellationToken).ConfigureAwait(false);
+                receipt = receiptBuffer.ToArray();
+            }
+        }
+
+        if (receipt.Length == 0)
+        {
+            throw new InvalidOperationException("Azure Artifact Signing returned an empty transparency receipt.");
+        }
+
+        this.receipt = receipt;
+        CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(statement.Span);
+        transparentStatement.AddReceipts(new List<byte[]> { receipt });
+        return transparentStatement.Encode();
+    }
+
+    /// <inheritdoc/>
+    protected override ExitCode Fail(ExitCode errorCode, Exception? ex, string? message = null)
+    {
+        if (message is not null)
+        {
+            this.Logger.LogError(message);
+        }
+
+        if (ex is not null)
+        {
+            this.Logger.LogException(ex);
+        }
+
+        return errorCode;
     }
 
     internal static bool TryCreateHttpsEndpoint(string value, out Uri? endpoint)
@@ -315,16 +329,10 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             && string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static TransparencyClient CreateTransparencyClient(
-        Uri endpoint,
-        TokenCredential credential)
-    {
-        return new TransparencyClient(credential, endpoint);
-    }
-
     private static string GetRequiredNonWhitespaceValue(IConfiguration configuration, string key)
     {
-        string value = GetRequiredValue(configuration, key);
+        string value = configuration[key]
+            ?? throw new ArgumentNullException(key, $"Required configuration value '{key}' is missing.");
         if (string.IsNullOrWhiteSpace(value))
         {
             throw new ArgumentException($"Required configuration value '{key}' cannot be empty.", key);
@@ -333,10 +341,8 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         return value;
     }
 
-    private static bool TryGetTimeout(IConfiguration configuration, out int timeoutSeconds)
+    private static TransparencyClient CreateTransparencyClient(Uri endpoint, TokenCredential credential)
     {
-        return int.TryParse(GetOptionalValue(configuration, "timeout", "60"), out timeoutSeconds)
-            && timeoutSeconds > 0;
+        return new TransparencyClient(credential, endpoint);
     }
-
 }

@@ -76,6 +76,30 @@ public abstract partial class CoseCommand
     public abstract ExitCode Run();
 
     /// <summary>
+    /// Reports a command failure without depending on the executable.
+    /// </summary>
+    /// <param name="errorCode">The failure exit code.</param>
+    /// <param name="ex">The exception to report.</param>
+    /// <param name="message">Additional failure context.</param>
+    /// <returns>The failure exit code.</returns>
+    protected virtual ExitCode Fail(ExitCode errorCode, Exception? ex, string? message = null)
+    {
+        string operation = GetType().Name.Replace("Command", string.Empty, StringComparison.Ordinal);
+        Console.Error.WriteLine($"COSE {operation} failed.");
+        if (message is not null)
+        {
+            Console.Error.WriteLine(message);
+        }
+
+        if (ex is not null)
+        {
+            Console.Error.WriteLine(ex);
+        }
+
+        return errorCode;
+    }
+
+    /// <summary>
     /// Sets properties based on command line option values.
     /// </summary>
     /// <param name="provider">A loaded CommandLineConfigurationProvider.</param>
@@ -150,32 +174,41 @@ public abstract partial class CoseCommand
                 content = UseAdvancedStreamHandling ? file.GetStreamResilient(MaxWaitTime) : file.GetStreamBasic(MaxWaitTime);
                 return
                     content.IsNullOrEmpty(nullCheckTimeout) ?
-                        CoseSignTool.Fail(ExitCode.EmptySourceFile, null, $"The file specified in /{optionName} was empty: {file.FullName}")
+                        Fail(ExitCode.EmptySourceFile, null, $"The file specified in /{optionName} was empty: {file.FullName}")
                     : ExitCode.Success;
             }
             catch (FileNotFoundException ex)
             {
-                return CoseSignTool.Fail(ExitCode.UserSpecifiedFileNotFound, ex, $"The file specified in /{optionName} was not found: {file.FullName}");
+                return Fail(ExitCode.UserSpecifiedFileNotFound, ex, $"The file specified in /{optionName} was not found: {file.FullName}");
             }
             catch (IOException ex)
             {
                 return
-                    ex.Message.Contains("is empty") ? CoseSignTool.Fail(ExitCode.EmptySourceFile, ex, $"The file specified in /{optionName} was empty: {file.FullName}") :
-                    ex.Message.Contains("another process") ? CoseSignTool.Fail(ExitCode.FileLocked, ex, $"The file specified in /{optionName} was in use by another process: {file.FullName}") :
-                    CoseSignTool.Fail(ExitCode.FileUnreadable, ex, $"The file specified in /{optionName} could not be read: {file.FullName}");
+                    ex.Message.Contains("is empty") ? Fail(ExitCode.EmptySourceFile, ex, $"The file specified in /{optionName} was empty: {file.FullName}") :
+                    ex.Message.Contains("another process") ? Fail(ExitCode.FileLocked, ex, $"The file specified in /{optionName} was in use by another process: {file.FullName}") :
+                    Fail(ExitCode.FileUnreadable, ex, $"The file specified in /{optionName} could not be read: {file.FullName}");
             }
             catch (Exception ex)
             {
-                return CoseSignTool.Fail(ExitCode.FileUnreadable, ex, $"The file specified in /{optionName} could not be read: {file.FullName}");
+                return Fail(ExitCode.FileUnreadable, ex, $"The file specified in /{optionName} could not be read: {file.FullName}");
             }
         }
 
-        content = Console.OpenStandardInput();
+        content = OpenStandardInput();
         string inputName = optionName == nameof(PayloadFile) ? "payload" : "signature";
         return
-            content.IsNullOrEmpty(nullCheckTimeout) ? CoseSignTool.Fail(ExitCode.MissingRequiredOption, null,
+            content.IsNullOrEmpty(nullCheckTimeout) ? Fail(ExitCode.MissingRequiredOption, null,
                 $"You must either specify a {inputName} file or pass the {inputName} content in as a Stream.")                    
             : ExitCode.Success;
+    }
+
+    /// <summary>
+    /// Opens the binary input stream used when no payload file was specified.
+    /// </summary>
+    /// <returns>The standard input stream.</returns>
+    protected virtual Stream OpenStandardInput()
+    {
+        return Console.OpenStandardInput();
     }
 
     /// <summary>
@@ -262,6 +295,7 @@ public abstract partial class CoseCommand
     /// <param name="provider">A CommandLineConfigurationProvider object to make the check.</param>
     /// <param name="name">The name of the command line option.</param>
     /// <param name="defaultValue">Optional. A default value to use if the option was not set. Defaults to null.</param>
+    /// <param name="converter">Optional converter for string-valued headers.</param>
     /// <exception cref="FileNotFoundException">The file associated with the commadn line option could not be found.</exception>
     /// <exception cref="ArgumentException">The file content could not be parsed into option headers.</exception>
     /// <returns>The comma-separated list the option was set to on the command line, split into an array, or the default value otherwise.</returns>
@@ -328,7 +362,11 @@ public abstract partial class CoseCommand
         });
     }
 
-    // One liner for file existence checks
+    /// <summary>
+    /// Rejects a missing input file.
+    /// </summary>
+    /// <param name="file">The file path to check.</param>
+    /// <param name="message">The error message when the file is absent.</param>
     protected static void ThrowIfMissing(string file, string message)
     {
         if (!File.Exists(file))

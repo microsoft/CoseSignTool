@@ -312,9 +312,12 @@ Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected hea
 the resulting transparent statement. If registration fails, no statement is written. The generic MST
 plugin and its `mst_register` command are unchanged.
 
-The host runs the built-in `sign` implementation with all its options, aliases, validation, and defaults.
-The plugin supplies the default Artifact Signing key provider and adds MST registration and receipt
-embedding before the host writes the final signature. CWT options such as `--cwt-sub`, `--cwt-iss`,
+The built-in `sign` command and this plugin inherit the same `SignCommandBase` in the shared
+`CoseSignTool.Abstractions` library, including its options, aliases, validation, and defaults.
+The plugin supplies the default Artifact Signing key provider and overrides the post-signing hook to
+register with MST and embed the receipt before the shared signer writes the final output.
+It runs through the normal plugin interface; no host signing dispatcher or executable reference is needed.
+CWT options such as `--cwt-sub`, `--cwt-iss`,
 `--cwt-aud`, and `--cwt`, the `--scitt` switch, and integer, string, and CBOR headers work exactly as
 they do with `sign`. Explicit certificate sources and certificate providers are also handled by `sign`.
 

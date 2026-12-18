@@ -61,6 +61,16 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         Assert.AreEqual(0, clientCreationCount);
     }
 
+    [TestMethod]
+    public void KeyOnlyUse_IsRejectedRatherThanSilentlySkippingRegistration()
+    {
+        ICertificateProviderPlugin provider = new AzureArtifactSigningSignMstRegisterCommand();
+        IConfiguration configuration = new ConfigurationBuilder().Build();
+
+        Assert.IsFalse(provider.CanCreateProvider(configuration));
+        Assert.ThrowsException<NotSupportedException>(() => provider.CreateProvider(configuration));
+    }
+
     /// <summary>
     /// Verifies the command exposes provider, signing, header, and registration options using plugin conventions.
     /// </summary>
@@ -142,6 +152,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
                 ["CwtClaims:2"] = "cti:release-id",
             })
             .Build();
+        configuration[aliases ? "cert-provider" : "CertProvider"] = command.ProviderName;
 
         try
         {
@@ -189,6 +200,7 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
     [DataRow("cwt", "exp:not-a-time")]
     [DataRow("ep", "invalid")]
     [DataRow("scitt", "invalid")]
+    [DataRow("cert-provider", "azure-artifact-signing")]
     public async Task ExecuteAsync_WithInvalidSigningOptions_DoesNotSignOrRegister(string option, string value)
     {
         string payloadPath = Path.GetTempFileName();

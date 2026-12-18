@@ -306,7 +306,8 @@ with PSS padding or RS512 with PKCS1 padding. A hash not advertised by a provide
 
 #### Signing and registering with MST through Azure Artifact Signing
 
-The Azure Artifact Signing plugin also provides `aas_sign_mst_register`. This command signs the
+The Azure Artifact Signing plugin provides `sign --cert-provider azure-artifact-signing-mst`
+and the existing `aas_sign_mst_register` command. This workflow signs the
 payload with Azure Artifact Signing, sends the original COSE Sign1 statement to the
 Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected header `394`, and writes
 the resulting transparent statement. If registration fails, no statement is written. The generic MST
@@ -314,14 +315,18 @@ plugin and its `mst_register` command are unchanged.
 
 The plugin owns the complete sign-and-register workflow. It obtains the Artifact Signing key provider,
 creates the COSE Sign1 statement through the existing CoseSign1 factory, and uses the existing
-header extenders for custom headers and CWT claims. The normal `sign` command, certificate-provider
-interface, ordinary Artifact Signing provider, and shared plugin loader are unchanged.
-This is a plugin command, not `sign --cert-provider azure-artifact-signing-mst`.
+header extenders for custom headers and CWT claims. The CLI entry point routes certificate plugins
+that also implement `IPluginCommand` to their complete command. For this provider it does not run
+`SignCommand.Run()` or build a COSE statement in the host. Payload processing, COSE construction,
+signing, MST registration, receipt attachment, and output all remain in the Artifact Signing plugin.
+`SignCommand.cs`, the certificate-provider interfaces, ordinary Artifact Signing provider, shared
+plugin loader, and signing/transparency libraries are unchanged. Key-only providers retain normal signing.
+Older hosts without command routing reject this provider instead of silently omitting registration.
 It embeds the payload by default to preserve its existing behavior; `--ep false` requests a detached
 statement. MST endpoint policy still determines which statements it accepts.
 
 ```bash
-CoseSignTool aas_sign_mst_register \
+CoseSignTool sign --cert-provider azure-artifact-signing-mst \
   --mst-instance-name your-mst \
   --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
   --aas-endpoint https://contoso.codesigning.azure.net/ \
@@ -339,6 +344,7 @@ CoseSignTool aas_sign_mst_register \
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
+| `--cert-provider` | For `sign` | Select `azure-artifact-signing-mst`. Omit when invoking `aas_sign_mst_register` directly. |
 | `--mst-instance-name` | Yes | Microsoft Signing Transparency instance name passed to the proxy. |
 | `--proxy-endpoint` | Yes | Azure Artifact Signing proxy endpoint. |
 | `--aas-endpoint` | Yes | Azure Artifact Signing endpoint used to sign the payload. |
@@ -363,6 +369,7 @@ CoseSignTool aas_sign_mst_register \
 
 The command also exposes the existing `CoseHeaderHelper` integer/string header-file and inline-header
 options. Signing aliases such as `--sf`, `--ha`, `--rsp`, `--cbph`, and `--cbuh` are accepted.
+`--wait`/`--MaxWaitTime` are aliases for this plugin's combined `--timeout`.
 Certificate-store, PFX, and PEM options do not apply to this Artifact Signing command.
 
 The tested MST profile accepts SHA-384 with PSS, producing PS384 (`-38`). SHA-384 with PKCS#1

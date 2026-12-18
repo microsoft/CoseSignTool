@@ -27,13 +27,15 @@ using AuthenticationFailedException = IdentityAlias::Azure.Identity.Authenticati
 /// Signs a payload with Azure Artifact Signing and registers the generated COSE Sign1 statement
 /// with Microsoft Signing Transparency through the Azure Artifact Signing proxy.
 /// </summary>
-public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase
+public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase, ICertificateProviderPlugin
 {
     private static readonly JsonSerializerOptions ResultJsonOptions = new() { WriteIndented = true };
     private static readonly Dictionary<string, string> SigningAliases = new(StringComparer.OrdinalIgnoreCase)
     {
         ["PayloadFile"] = "payload",
+        ["p"] = "payload",
         ["SignatureFile"] = "signature",
+        ["sig"] = "signature",
         ["sf"] = "signature",
         ["cty"] = "ContentType",
         ["HashAlgorithm"] = "hash-algorithm",
@@ -51,6 +53,10 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         ["cwt"] = "CwtClaims",
         ["ep"] = "EmbedPayload",
         ["scitt"] = "EnableScittCompliance",
+        ["MaxWaitTime"] = "timeout",
+        ["wait"] = "timeout",
+        ["cert-provider"] = "CertProvider",
+        ["cp"] = "CertProvider",
     };
 
     private readonly Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory;
@@ -100,6 +106,9 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     public override string Name => "aas_sign_mst_register";
 
     /// <inheritdoc/>
+    public string ProviderName => "azure-artifact-signing-mst";
+
+    /// <inheritdoc/>
     public override string Description =>
         "Signs a payload with Azure Artifact Signing and registers the generated COSE statement with MST.";
 
@@ -144,6 +153,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 ["CwtClaims"] = "Custom CWT claim in label:value format; indexed configuration entries are also supported",
                 ["EmbedPayload"] = "Embed the payload in the statement (default: true, preserving this command's behavior)",
                 ["EnableScittCompliance"] = "Add automatic SCITT claims (default: true); explicit CWT claims still apply when false",
+                ["CertProvider"] = "Select azure-artifact-signing-mst to run this plugin's complete signing workflow",
                 ["cbor-protected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-protected-headers"],
                 ["cbor-unprotected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-unprotected-headers"],
             };
@@ -165,6 +175,43 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     /// <inheritdoc/>
     public override IReadOnlyCollection<string> BooleanOptions =>
         new[] { "EmbedPayload", "ep", "EnableScittCompliance", "scitt" };
+
+    /// <inheritdoc/>
+    public IDictionary<string, string> GetProviderOptions()
+    {
+        Dictionary<string, string> options = this.Options.Keys.ToDictionary(
+            name => $"--{name}",
+            name => SigningAliases.TryGetValue(name, out string? target) ? target : name);
+        options["--quiet"] = "quiet";
+        options["--verbose"] = "verbose";
+        options["--verbosity"] = "verbosity";
+        return options;
+    }
+
+    /// <summary>
+    /// Returns false because this provider owns the complete command, not a key-only signing operation.
+    /// </summary>
+    /// <param name="configuration">The provider configuration.</param>
+    /// <returns>False. Use the plugin command to sign and register.</returns>
+    public bool CanCreateProvider(IConfiguration configuration) => false;
+
+    /// <summary>
+    /// Rejects key-only use so hosts without full-workflow routing cannot silently omit MST registration.
+    /// </summary>
+    /// <param name="configuration">The provider configuration.</param>
+    /// <param name="logger">The optional plugin logger.</param>
+    /// <returns>No signing key is returned.</returns>
+    /// <exception cref="NotSupportedException">This provider must execute its complete signing command.</exception>
+    public ICoseSigningKeyProvider CreateProvider(IConfiguration configuration, IPluginLogger? logger = null)
+    {
+        throw new NotSupportedException(
+            "azure-artifact-signing-mst must execute its plugin signing command; key-only signing would omit MST registration. " +
+            "Use aas_sign_mst_register or a host that supports full-workflow certificate plugins.");
+    }
+
+    /// <inheritdoc/>
+    public string GetUsageDocumentation() =>
+        $"CoseSignTool sign --cert-provider {this.ProviderName} <signing-and-MST-options>{Environment.NewLine}{this.Usage}";
 
     /// <inheritdoc/>
     public override Task<PluginExitCode> ExecuteAsync(
@@ -195,6 +242,12 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         {
             using ConfigurationManager signingConfiguration = CreateSigningConfiguration(configuration);
             configuration = signingConfiguration;
+            if (configuration["CertProvider"] is string selectedProvider
+                && !selectedProvider.Equals(this.ProviderName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"This command supports only certificate provider '{this.ProviderName}'.", nameof(configuration));
+            }
+
             string mstInstanceName = GetRequiredNonWhitespaceValue(configuration, "mst-instance-name");
             string proxyEndpoint = GetRequiredNonWhitespaceValue(configuration, "proxy-endpoint");
             string aasEndpoint = GetRequiredNonWhitespaceValue(configuration, "aas-endpoint");

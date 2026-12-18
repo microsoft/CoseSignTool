@@ -11,8 +11,10 @@ using System;
 using Azure.CodeSigning;
 using Azure.Core;
 using Azure.Developer.ArtifactSigning.CryptoProvider;
+using Azure.Developer.ArtifactSigning.CryptoProvider.Interfaces;
 using Azure.Developer.ArtifactSigning.CryptoProvider.Models;
 using CoseSign1.Certificates.AzureArtifactSigning;
+using CoseSign1.Interfaces;
 using DefaultAzureCredential = IdentityAlias::Azure.Identity.DefaultAzureCredential; // CodeQL [SM02196] DefaultAzureCredential is the recommended approach for client applications and libraries to authenticate to Azure services
 using DefaultAzureCredentialOptions = IdentityAlias::Azure.Identity.DefaultAzureCredentialOptions;
 
@@ -57,13 +59,13 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
         };
 
     /// <inheritdoc/>
-    public string ProviderName => "azure-artifact-signing";
+    public virtual string ProviderName => "azure-artifact-signing";
 
     /// <inheritdoc/>
-    public string Description => "Azure Artifact Signing cloud-based certificate provider";
+    public virtual string Description => "Azure Artifact Signing cloud-based certificate provider";
 
     /// <inheritdoc/>
-    public IDictionary<string, string> GetProviderOptions()
+    public virtual IDictionary<string, string> GetProviderOptions()
     {
         return new Dictionary<string, string>
         {
@@ -76,7 +78,7 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
     }
 
     /// <inheritdoc/>
-    public bool CanCreateProvider(IConfiguration configuration)
+    public virtual bool CanCreateProvider(IConfiguration configuration)
     {
         // Check for required parameters
         string? endpoint = configuration["aas-endpoint"];
@@ -169,7 +171,7 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
                 signContextOptions);
 
             logger?.LogVerbose("Creating AzureArtifactSigningCoseSigningKeyProvider...");
-            AzureArtifactSigningCoseSigningKeyProvider provider = new AzureArtifactSigningCoseSigningKeyProvider(signContext);
+            ICoseSigningKeyProvider provider = this.CreateSigningKeyProvider(signContext, configuration, logger, credential);
 
             logger?.LogInformation("Azure Artifact Signing provider created successfully.");
             return provider;
@@ -194,6 +196,29 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
                 "and the specified endpoint, account name, and certificate profile are correct.",
                 ex);
         }
+    }
+
+    /// <summary>
+    /// Creates the signing key provider using the configured Artifact Signing context and credential.
+    /// </summary>
+    /// <param name="signContext">The existing Artifact Signing context.</param>
+    /// <param name="configuration">The provider configuration.</param>
+    /// <param name="logger">Optional command logger.</param>
+    /// <param name="credential">The credential already used by the signing context.</param>
+    /// <returns>The signing key provider.</returns>
+    protected virtual ICoseSigningKeyProvider CreateSigningKeyProvider(
+        ISignContext signContext,
+        IConfiguration configuration,
+        IPluginLogger? logger,
+        TokenCredential credential)
+    {
+        return new AzureArtifactSigningCoseSigningKeyProvider(signContext);
+    }
+
+    /// <inheritdoc/>
+    public virtual ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
+    {
+        return new CoseSign1.CoseSign1MessageFactory();
     }
 
     internal static TokenCredential CreateCredential(IConfiguration configuration, IPluginLogger? logger = null)
@@ -275,7 +300,7 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
     }
 
     /// <inheritdoc/>
-    public string GetUsageDocumentation()
+    public virtual string GetUsageDocumentation()
     {
         return @"
 Azure Artifact Signing Certificate Provider

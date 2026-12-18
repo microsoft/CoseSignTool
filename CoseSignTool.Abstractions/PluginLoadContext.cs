@@ -113,6 +113,13 @@ public class PluginLoadContext : AssemblyLoadContext
             // ISupportsScittCompliance (host capability check on plugin-returned providers).
             "CoseSign1.Abstractions",
 
+            // ICoseSign1MessageFactory and its signing options cross the host/plugin boundary
+            // when the host invokes a plugin-supplied factory.
+            "CoseSign1",
+
+            // ICoseSigningKeyProvider.GetProtectedHeaders/GetUnProtectedHeaders return CoseHeaderMap.
+            "System.Security.Cryptography.Cose",
+
             // ICoseHeaderExtender flows out of CoseHeaderHelper.CreateHeaderExtender (which lives
             // in CoseSignTool.Abstractions) and is consumed by plugin signing commands. Both sides
             // must agree on the interface's type identity.

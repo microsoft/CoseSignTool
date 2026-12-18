@@ -228,14 +228,6 @@ public class CoseSignTool
                     {
                         return Usage(SignCommand.Usage, badArg);
                     }
-                    if (provider.TryGet(nameof(SignCommand.CertProvider), out string? providerName)
-                        && !string.IsNullOrWhiteSpace(providerName)
-                        && CertificateProviderManager.GetProvider(providerName) is IPluginCommand signingCommand)
-                    {
-                        using ConfigurationRoot configuration = new(new List<IConfigurationProvider> { provider });
-                        return ExecutePluginCommand(signingCommand, configuration);
-                    }
-
                     SignCommand signCommand = new(provider);
                     signCommand.SetCertificateProviderPluginManager(CertificateProviderManager);
                     return signCommand.Run();
@@ -282,11 +274,8 @@ public class CoseSignTool
             return SignCommand.Options;
         }
 
-        // Full-workflow plugins declare their own options; key-only providers retain normal sign options.
-        Dictionary<string, string> merged = plugin is IPluginCommand
-            ? SignCommand.Options.Where(option => option.Value == nameof(SignCommand.CertProvider))
-                .ToDictionary(option => option.Key, option => option.Value)
-            : new(SignCommand.Options);
+        // Merge provider-specific options into a copy of SignCommand.Options
+        Dictionary<string, string> merged = new(SignCommand.Options);
         foreach (KeyValuePair<string, string> kvp in plugin.GetProviderOptions().Where(kvp => !merged.ContainsKey(kvp.Key)))
         {
             merged[kvp.Key] = kvp.Value;
@@ -370,7 +359,12 @@ public class CoseSignTool
                 .AddCommandLine(args, commandOptions)
                 .Build();
 
-            return ExecutePluginCommand(command, configuration);
+            // Configure logging based on command-line flags
+            IPluginLogger logger = CreateLoggerFromConfiguration(configuration);
+            command.SetLogger(logger);
+
+            PluginExitCode result = command.ExecuteAsync(configuration).GetAwaiter().GetResult();
+            return (ExitCode)(int)result;
         }
         catch (FileNotFoundException ex)
         {
@@ -380,14 +374,6 @@ public class CoseSignTool
         {
             return Fail(ExitCode.UnknownError, ex);
         }
-    }
-
-    private static ExitCode ExecutePluginCommand(IPluginCommand command, IConfiguration configuration)
-    {
-        IPluginLogger logger = CreateLoggerFromConfiguration(configuration);
-        command.SetLogger(logger);
-        PluginExitCode result = command.ExecuteAsync(configuration).GetAwaiter().GetResult();
-        return (ExitCode)(int)result;
     }
 
     /// <summary>

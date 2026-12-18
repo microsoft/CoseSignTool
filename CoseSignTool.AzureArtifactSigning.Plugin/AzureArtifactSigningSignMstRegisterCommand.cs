@@ -8,6 +8,7 @@ extern alias IdentityAlias;
 namespace CoseSignTool.AzureArtifactSigning.Plugin;
 
 using System.Security.Cryptography;
+using System.Security.Cryptography.Cose;
 using Azure;
 using Azure.ArtifactSigning.MST;
 using Azure.Core;
@@ -15,7 +16,7 @@ using CoseSign1;
 using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Abstractions.Interfaces;
 using CoseSign1.Headers;
-using CoseSign1.Transparent;
+using CoseSign1.Transparent.Extensions;
 using CoseSignTool.Abstractions;
 using CoseSignTool.Abstractions.Helpers;
 using Microsoft.Extensions.Configuration;
@@ -28,9 +29,6 @@ using AuthenticationFailedException = IdentityAlias::Azure.Identity.Authenticati
 /// </summary>
 public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase
 {
-    internal const string CommandName = "sign-mst";
-    internal const string LegacyCommandName = "aas_sign_mst_register";
-    private readonly string commandName;
     private static readonly JsonSerializerOptions ResultJsonOptions = new() { WriteIndented = true };
     private static readonly Dictionary<string, string> SigningAliases = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -66,7 +64,6 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         HashAlgorithmName,
         RSASignaturePadding,
         ICoseHeaderExtender?,
-        TransparencyService,
         CancellationToken,
         Task<ReadOnlyMemory<byte>>> signPayloadAsync;
 
@@ -74,12 +71,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     /// Initializes a new instance of the <see cref="AzureArtifactSigningSignMstRegisterCommand"/> class.
     /// </summary>
     public AzureArtifactSigningSignMstRegisterCommand()
-        : this(CommandName)
-    {
-    }
-
-    internal AzureArtifactSigningSignMstRegisterCommand(string commandName)
-        : this(CreateTransparencyClient, SignPayloadAsync, commandName: commandName)
+        : this(CreateTransparencyClient, SignPayloadAsync)
     {
     }
 
@@ -94,21 +86,18 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             HashAlgorithmName,
             RSASignaturePadding,
             ICoseHeaderExtender?,
-            TransparencyService,
             CancellationToken,
             Task<ReadOnlyMemory<byte>>>? signPayloadAsync = null,
-        Func<Stream>? openStandardInput = null,
-        string commandName = CommandName)
+        Func<Stream>? openStandardInput = null)
     {
         this.transparencyClientFactory = transparencyClientFactory
             ?? throw new ArgumentNullException(nameof(transparencyClientFactory));
         this.signPayloadAsync = signPayloadAsync ?? SignPayloadAsync;
         this.openStandardInput = openStandardInput ?? Console.OpenStandardInput;
-        this.commandName = commandName;
     }
 
     /// <inheritdoc/>
-    public override string Name => this.commandName;
+    public override string Name => "aas_sign_mst_register";
 
     /// <inheritdoc/>
     public override string Description =>
@@ -116,7 +105,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
 
     /// <inheritdoc/>
     public override string Usage =>
-        $"CoseSignTool {this.Name} --mst-instance-name <name> --proxy-endpoint <aas-proxy-url> " +
+        "CoseSignTool aas_sign_mst_register --mst-instance-name <name> --proxy-endpoint <aas-proxy-url> " +
         "--aas-endpoint <aas-signing-url> --aas-account-name <name> --aas-cert-profile-name <name> " +
         "[--payload <file|->] --signature <statement-output-file> [--output <result-file>] " +
         "[--ContentType <media-type>] " +
@@ -215,14 +204,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             bool useStandardInput = string.IsNullOrWhiteSpace(payloadPath) || payloadPath == "-";
             string signaturePath = GetRequiredNonWhitespaceValue(configuration, "signature");
             string? outputPath = GetOptionalValue(configuration, "output");
-            StringComparison pathComparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (!string.IsNullOrWhiteSpace(outputPath)
-                && (string.Equals(Path.GetFullPath(outputPath), Path.GetFullPath(signaturePath), pathComparison)
-                    || (!useStandardInput && string.Equals(Path.GetFullPath(outputPath), Path.GetFullPath(payloadPath!), pathComparison))))
-            {
-                throw new ArgumentException("The registration result (--output) must be separate from the payload and signature files.");
-            }
+            string? correlationId = GetOptionalValue(configuration, "correlation-id");
             string contentType = GetOptionalValue(
                 configuration,
                 "ContentType",
@@ -243,7 +225,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
 
             if (!TryGetTimeout(configuration, out int timeoutSeconds))
             {
-                Logger.LogError("Invalid timeout value. Must be a positive integer within the supported timer range.");
+                Logger.LogError("Invalid timeout value. Must be a positive integer.");
                 return PluginExitCode.InvalidArgumentValue;
             }
 
@@ -277,7 +259,6 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             TransparencyClient client = this.transparencyClientFactory(proxyEndpointUri!, credential);
-            AzureArtifactSigningMstTransparencyService transparencyService = new(client, configuration, Logger);
 
             Logger.LogInformation("Signing payload with Azure Artifact Signing...");
             Logger.LogVerbose($"  Signing endpoint: {aasEndpointUri}");
@@ -297,13 +278,49 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                     hashAlgorithm,
                     rsaSignaturePadding,
                     headerExtender,
-                    transparencyService,
                     linkedCts.Token).ConfigureAwait(false);
             }
 
-            byte[] receipt = transparencyService.Receipt
-                ?? throw new InvalidOperationException("The signing workflow returned no transparency receipt.");
-            await File.WriteAllBytesAsync(signaturePath, statement.ToArray(), linkedCts.Token).ConfigureAwait(false);
+            Logger.LogInformation("Registering the generated COSE statement with MST through Azure Artifact Signing...");
+            Logger.LogVerbose($"  MST instance: {mstInstanceName}");
+            Logger.LogVerbose($"  Proxy endpoint: {proxyEndpointUri}");
+            Logger.LogVerbose($"  Signature: {signaturePath} ({statement.Length} bytes)");
+
+            using Stream statementStream = BinaryData.FromBytes(statement).ToStream();
+            Response<Stream> response = await client.RegisterTransparencyAsync(
+                accountName,
+                certificateProfileName,
+                mstInstanceName,
+                statementStream,
+                correlationId,
+                linkedCts.Token).ConfigureAwait(false);
+
+            byte[] receipt;
+            await using (Stream receiptStream = response.Value)
+            {
+                if (receiptStream.CanSeek)
+                {
+                    receipt = new byte[checked((int)(receiptStream.Length - receiptStream.Position))];
+                    await receiptStream.ReadExactlyAsync(receipt, linkedCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    // The embedding API needs an exact byte[]; buffer only when the length is unknown.
+                    using MemoryStream receiptBuffer = new();
+                    await receiptStream.CopyToAsync(receiptBuffer, linkedCts.Token).ConfigureAwait(false);
+                    receipt = receiptBuffer.ToArray();
+                }
+            }
+
+            if (receipt.Length == 0)
+            {
+                throw new InvalidOperationException("Azure Artifact Signing returned an empty transparency receipt.");
+            }
+
+            CoseSign1Message transparentStatement = CoseMessage.DecodeSign1(statement.Span);
+            transparentStatement.AddReceipts(new List<byte[]> { receipt });
+            byte[] transparentStatementBytes = transparentStatement.Encode();
+            await File.WriteAllBytesAsync(signaturePath, transparentStatementBytes, linkedCts.Token).ConfigureAwait(false);
 
             Logger.LogInformation($"Transparent COSE statement written to: {signaturePath}");
             Logger.LogInformation("Signing and registration through Azure Artifact Signing completed successfully.");
@@ -406,7 +423,6 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         HashAlgorithmName hashAlgorithm,
         RSASignaturePadding rsaSignaturePadding,
         ICoseHeaderExtender? headerExtender,
-        TransparencyService transparencyService,
         CancellationToken cancellationToken)
     {
         AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
@@ -416,7 +432,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
             scittProvider.EnableScittCompliance = bool.Parse(configuration["EnableScittCompliance"]!);
         }
 
-        TransparentCoseSign1MessageFactory messageFactory = new(transparencyService);
+        CoseSign1MessageFactory messageFactory = new();
         CoseSign1MessageSigningOptions signingOptions = new()
         {
             HashAlgorithm = hashAlgorithm,
@@ -591,7 +607,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     private static bool TryGetTimeout(IConfiguration configuration, out int timeoutSeconds)
     {
         return int.TryParse(GetOptionalValue(configuration, "timeout", "60"), out timeoutSeconds)
-            && timeoutSeconds > 0 && timeoutSeconds <= uint.MaxValue / 1000;
+            && timeoutSeconds > 0;
     }
 
     private static HashAlgorithmName ParseHashAlgorithm(string? hashAlgorithm)

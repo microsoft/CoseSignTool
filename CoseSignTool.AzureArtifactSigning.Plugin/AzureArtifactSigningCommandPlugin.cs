@@ -10,8 +10,7 @@ public sealed class AzureArtifactSigningCommandPlugin : ICoseSignToolPlugin
 {
     private static readonly IPluginCommand[] PluginCommands =
     {
-        new AzureArtifactSigningSignMstRegisterCommand(),
-        new AzureArtifactSigningSignMstRegisterCommand(AzureArtifactSigningSignMstRegisterCommand.LegacyCommandName)
+        new AzureArtifactSigningSignMstRegisterCommand()
     };
 
     /// <inheritdoc/>

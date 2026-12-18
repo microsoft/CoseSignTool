@@ -306,16 +306,14 @@ with PSS padding or RS512 with PKCS1 padding. A hash not advertised by a provide
 
 #### Signing and registering with MST through Azure Artifact Signing
 
-The Azure Artifact Signing plugin provides `sign-mst`, with `aas_sign_mst_register` retained as a
-compatible alias. This command signs the
+The Azure Artifact Signing plugin also provides `aas_sign_mst_register`. This command signs the
 payload with Azure Artifact Signing, sends the original COSE Sign1 statement to the
 Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected header `394`, and writes
 the resulting transparent statement. If registration fails, no statement is written. The generic MST
 plugin and its `mst_register` command are unchanged.
 
 The plugin owns the complete sign-and-register workflow. It obtains the Artifact Signing key provider,
-uses `TransparentCoseSign1MessageFactory` to create the signed statement and register it through the
-Artifact Signing transparency adapter, and uses the existing
+creates the COSE Sign1 statement through the existing CoseSign1 factory, and uses the existing
 header extenders for custom headers and CWT claims. The normal `sign` command, certificate-provider
 interface, ordinary Artifact Signing provider, and shared plugin loader are unchanged.
 This is a plugin command, not `sign --cert-provider azure-artifact-signing-mst`.
@@ -323,7 +321,7 @@ It embeds the payload by default to preserve its existing behavior; `--ep false`
 statement. MST endpoint policy still determines which statements it accepts.
 
 ```bash
-CoseSignTool sign-mst \
+CoseSignTool aas_sign_mst_register \
   --mst-instance-name your-mst \
   --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
   --aas-endpoint https://contoso.codesigning.azure.net/ \

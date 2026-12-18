@@ -229,8 +229,8 @@ public class SignCommandTests
     {
         string payloadFile = FileSystemUtils.GeneratePayloadFile();
         string signatureFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
-        FactorySelectingSigningKeyProvider keyProvider = new(SelfSignedCert, fail);
-        HashSelectionCertificateProviderPlugin plugin = new(keyProvider);
+        X509Certificate2CoseSigningKeyProvider keyProvider = new(SelfSignedCert);
+        HashSelectionCertificateProviderPlugin plugin = new(keyProvider, fail);
         CertificateProviderPluginManager manager = new();
         manager.RegisterPlugin(plugin);
         string[] args =
@@ -249,7 +249,7 @@ public class SignCommandTests
 
             ExitCode result = command.Run();
 
-            keyProvider.FactoryRequested.Should().BeTrue();
+            plugin.FactoryRequested.Should().BeTrue();
             if (fail)
             {
                 result.Should().Be(ExitCode.InvalidArgumentValue);
@@ -273,35 +273,35 @@ public class SignCommandTests
         }
     }
 
-    private sealed class FactorySelectingSigningKeyProvider(X509Certificate2 certificate, bool fail)
-        : X509Certificate2CoseSigningKeyProvider(certificate), ICoseSign1MessageFactoryProvider
-    {
-        public bool FactoryRequested { get; private set; }
-
-        public ICoseSign1MessageFactory CreateMessageFactory()
-        {
-            this.FactoryRequested = true;
-            if (fail)
-            {
-                throw new CoseSigningException("The selected factory could not be created.");
-            }
-
-            return new CoseSign1MessageFactory();
-        }
-    }
-
     private sealed class HashSelectionCertificateProviderPlugin : ICertificateProviderPlugin
     {
         private readonly ICoseSigningKeyProvider provider;
+        private readonly bool fail;
 
-        internal HashSelectionCertificateProviderPlugin(ICoseSigningKeyProvider provider) => this.provider = provider;
+        internal HashSelectionCertificateProviderPlugin(ICoseSigningKeyProvider provider, bool fail = false)
+        {
+            this.provider = provider;
+            this.fail = fail;
+        }
 
+        public bool FactoryRequested { get; private set; }
         public string ProviderName => "test-hash-provider";
         public string Description => "Test provider that does not read the configured hash algorithm.";
         public IDictionary<string, string> GetProviderOptions() => new Dictionary<string, string>();
         public bool CanCreateProvider(IConfiguration configuration) => true;
         public ICoseSigningKeyProvider CreateProvider(IConfiguration configuration, IPluginLogger? logger = null) => provider;
         public string GetUsageDocumentation() => Description;
+
+        public ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
+        {
+            this.FactoryRequested = true;
+            if (this.fail)
+            {
+                throw new CoseSigningException("The selected factory could not be created.");
+            }
+
+            return new CoseSign1MessageFactory();
+        }
     }
 
     private sealed class Sha256OnlySigningKeyProvider : X509Certificate2CoseSigningKeyProvider

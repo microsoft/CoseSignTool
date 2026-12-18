@@ -106,8 +106,7 @@ public class PluginLoadContext : AssemblyLoadContext
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             // Plugin contracts: ICoseSignToolPlugin, IPluginCommand, ICertificateProviderPlugin,
-            // IPluginLogger, PluginExitCode, CoseHeaderHelper, CoseHeaderDto<T>,
-            // ICoseSign1MessageFactoryProvider.
+            // IPluginLogger, PluginExitCode, CoseHeaderHelper, CoseHeaderDto<T>.
             "CoseSignTool.Abstractions",
 
             // Cose contracts: ICoseSigningKeyProvider (returned by ICertificateProviderPlugin),

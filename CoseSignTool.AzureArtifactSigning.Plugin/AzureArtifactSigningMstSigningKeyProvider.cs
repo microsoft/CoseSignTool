@@ -6,18 +6,16 @@ namespace CoseSignTool.AzureArtifactSigning.Plugin;
 using Azure.ArtifactSigning.MST;
 using Azure.Developer.ArtifactSigning.CryptoProvider.Interfaces;
 using CoseSign1.Certificates.AzureArtifactSigning;
-using CoseSign1.Interfaces;
 using CoseSign1.Transparent;
 using CoseSignTool.Abstractions;
 using Microsoft.Extensions.Configuration;
 
 /// <summary>
-/// Reuses Artifact Signing and supplies a transparency-aware message factory.
+/// Reuses Artifact Signing and retains its matching transparency service.
 /// </summary>
-internal class AzureArtifactSigningMstSigningKeyProvider :
-    AzureArtifactSigningCoseSigningKeyProvider, ICoseSign1MessageFactoryProvider
+internal class AzureArtifactSigningMstSigningKeyProvider : AzureArtifactSigningCoseSigningKeyProvider
 {
-    private readonly TransparencyService transparencyService;
+    internal TransparencyService TransparencyService { get; }
 
     internal AzureArtifactSigningMstSigningKeyProvider(
         ISignContext signContext,
@@ -26,12 +24,6 @@ internal class AzureArtifactSigningMstSigningKeyProvider :
         IPluginLogger? logger)
         : base(signContext)
     {
-        this.transparencyService = new AzureArtifactSigningMstTransparencyService(client, configuration, logger);
-    }
-
-    /// <inheritdoc/>
-    public ICoseSign1MessageFactory CreateMessageFactory()
-    {
-        return new TransparentCoseSign1MessageFactory(this.transparencyService);
+        this.TransparencyService = new AzureArtifactSigningMstTransparencyService(client, configuration, logger);
     }
 }

@@ -7,6 +7,8 @@ using Azure.ArtifactSigning.MST;
 using Azure.Core;
 using Azure.Developer.ArtifactSigning.CryptoProvider.Interfaces;
 using CoseSign1.Abstractions.Interfaces;
+using CoseSign1.Interfaces;
+using CoseSign1.Transparent;
 using CoseSignTool.Abstractions;
 using Microsoft.Extensions.Configuration;
 
@@ -72,6 +74,17 @@ public class AzureArtifactSigningMstCertificateProviderPlugin : AzureArtifactSig
         Uri proxyEndpoint = GetHttpsEndpoint(configuration, "proxy-endpoint");
         TransparencyClient client = this.transparencyClientFactory(proxyEndpoint, credential);
         return new AzureArtifactSigningMstSigningKeyProvider(signContext, client, configuration, logger);
+    }
+
+    /// <inheritdoc/>
+    public override ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
+    {
+        if (signingKeyProvider is not AzureArtifactSigningMstSigningKeyProvider provider)
+        {
+            throw new ArgumentException("The signing key provider must be created by this Artifact Signing MST plugin.", nameof(signingKeyProvider));
+        }
+
+        return new TransparentCoseSign1MessageFactory(provider.TransparencyService);
     }
 
     private static Uri GetHttpsEndpoint(IConfiguration configuration, string name)

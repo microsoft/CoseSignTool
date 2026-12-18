@@ -14,6 +14,7 @@ using Azure.Developer.ArtifactSigning.CryptoProvider;
 using Azure.Developer.ArtifactSigning.CryptoProvider.Interfaces;
 using Azure.Developer.ArtifactSigning.CryptoProvider.Models;
 using CoseSign1.Certificates.AzureArtifactSigning;
+using CoseSign1.Interfaces;
 using DefaultAzureCredential = IdentityAlias::Azure.Identity.DefaultAzureCredential; // CodeQL [SM02196] DefaultAzureCredential is the recommended approach for client applications and libraries to authenticate to Azure services
 using DefaultAzureCredentialOptions = IdentityAlias::Azure.Identity.DefaultAzureCredentialOptions;
 
@@ -212,6 +213,12 @@ public class AzureArtifactSigningCertificateProviderPlugin : ICertificateProvide
         TokenCredential credential)
     {
         return new AzureArtifactSigningCoseSigningKeyProvider(signContext);
+    }
+
+    /// <inheritdoc/>
+    public virtual ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
+    {
+        return new CoseSign1.CoseSign1MessageFactory();
     }
 
     internal static TokenCredential CreateCredential(IConfiguration configuration, IPluginLogger? logger = null)

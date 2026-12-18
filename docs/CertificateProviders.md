@@ -287,7 +287,7 @@ that maintains its own token cache, instead of creating a new authentication obj
 AzureArtifactSigningCertificateProviderPlugin providerPlugin = new AzureArtifactSigningMstCertificateProviderPlugin();
 ICoseSigningKeyProvider signingProvider = providerPlugin.CreateProvider(configuration, logger: null, credential: credential);
 ICoseSign1MessageFactory messageFactory =
-    ((ICoseSign1MessageFactoryProvider)signingProvider).CreateMessageFactory();
+    providerPlugin.CreateMessageFactory(signingProvider);
 ReadOnlyMemory<byte> transparentStatement =
     await messageFactory.CreateCoseSign1MessageBytesAsync(payload, signingProvider);
 ```
@@ -317,9 +317,11 @@ the generic MST plugin's `mst_register` command are unchanged.
 The MST provider inherits the existing Artifact Signing provider. All ordinary signing options,
 aliases, CWT claims, SCITT control, hash/padding, headers, and input/output behavior come directly
 from the existing `sign` command. The plugin does not implement a separate signer or option parser.
-The provider supplies a `CoseSign1.Transparent.TransparentCoseSign1MessageFactory` through the optional
-`CoseSignTool.Abstractions.ICoseSign1MessageFactoryProvider` capability. The normal `sign` command selects this factory without
-knowing about MST. The transparent factory composes the ordinary signing factory with the existing
+The Artifact Signing plugin directly creates a `CoseSign1.Transparent.TransparentCoseSign1MessageFactory`
+through the existing `ICertificateProviderPlugin.CreateMessageFactory` contract. The normal `sign` command
+continues processing the payload, options, headers and output; it does not dispatch a separate plugin command.
+Existing certificate-provider plugins default to the ordinary signing factory.
+The transparent factory composes the ordinary signing factory with the existing
 `TransparencyService` abstraction; the ordinary COSE factory does not orchestrate receipts.
 Payloads are detached by default; add `--ep` to embed them.
 

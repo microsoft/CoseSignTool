@@ -6,6 +6,7 @@
 namespace CoseSignTool.Abstractions.Tests;
 
 using CoseSign1.Abstractions.Interfaces;
+using CoseSign1.Interfaces;
 using Microsoft.Extensions.Configuration;
 using Moq;
 using System;
@@ -13,6 +14,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.Cose;
+using System.Threading.Tasks;
 
 /// <summary>
 /// Tests for <see cref="CertificateProviderPluginManager"/>.
@@ -20,6 +24,25 @@ using System.Reflection;
 [TestClass]
 public class CertificateProviderPluginManagerTests
 {
+    [TestMethod]
+    public async Task ExistingPluginWithoutFactoryOverride_StillCreatesOrdinarySignature()
+    {
+        ICertificateProviderPlugin plugin = new TestCertificateProviderPlugin();
+        using RSA rsa = RSA.Create(2048);
+        Mock<ICoseSigningKeyProvider> key = new(MockBehavior.Strict);
+        key.Setup(provider => provider.GetProtectedHeaders()).Returns(new CoseHeaderMap());
+        key.Setup(provider => provider.GetUnProtectedHeaders()).Returns(new CoseHeaderMap());
+        key.Setup(provider => provider.HashAlgorithm).Returns(HashAlgorithmName.SHA256);
+        key.Setup(provider => provider.GetRSAKey(It.IsAny<bool>())).Returns(rsa);
+        ICoseSign1MessageFactory factory = plugin.CreateMessageFactory(key.Object);
+        byte[] payload = { 1, 2, 3 };
+
+        ReadOnlyMemory<byte> signature = await factory.CreateCoseSign1MessageBytesAsync(payload, key.Object);
+
+        CoseSign1Message message = CoseMessage.DecodeSign1(signature.Span);
+        Assert.IsTrue(message.VerifyDetached(rsa, payload));
+    }
+
     /// <summary>
     /// Tests that constructor succeeds without a logger.
     /// </summary>

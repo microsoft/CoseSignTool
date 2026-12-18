@@ -373,9 +373,11 @@ public class SignCommand : CoseCommand
             using CancellationTokenSource timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(MaxWaitTime));
 
             // Generate the COSE signature asynchronously with cancellation support.
-            ICoseSign1MessageFactory messageFactory = signingKeyProvider is ICoseSign1MessageFactoryProvider factoryProvider
-                ? factoryProvider.CreateMessageFactory()
-                : new CoseSign1MessageFactory();
+            ICoseSign1MessageFactory messageFactory = string.IsNullOrWhiteSpace(CertProvider)
+                ? new CoseSign1MessageFactory()
+                : (PluginManager?.GetProvider(CertProvider)
+                    ?? throw new InvalidOperationException($"Certificate provider '{CertProvider}' is not available."))
+                    .CreateMessageFactory(signingKeyProvider);
             CoseSign1MessageSigningOptions signingOptions = new()
             {
                 HashAlgorithm = HashAlgorithm,

@@ -17,6 +17,7 @@ using CoseSign1.Abstractions.Interfaces;
 using CoseSign1.Headers;
 using CoseSign1.Headers.Extensions;
 using CoseSign1.Interfaces;
+using CoseSign1.Transparent;
 using CoseSign1.Transparent.Extensions;
 using CoseSignTool.Abstractions;
 using Microsoft.Extensions.Configuration;
@@ -43,13 +44,14 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
 
         ICoseSigningKeyProvider provider = combined.CreateProvider(configuration);
 
-        Assert.IsInstanceOfType<ICoseSign1MessageFactoryProvider>(provider);
         Assert.IsInstanceOfType<ISupportsHashAlgorithms>(provider);
         Assert.IsInstanceOfType<ISupportsScittCompliance>(provider);
         ((ISupportsScittCompliance)provider).EnableScittCompliance = false;
         Assert.IsFalse(((ISupportsScittCompliance)provider).EnableScittCompliance);
-        Assert.IsFalse(ordinary.CreateProvider(configuration) is ICoseSign1MessageFactoryProvider);
-        ICoseSign1MessageFactory factory = ((ICoseSign1MessageFactoryProvider)provider).CreateMessageFactory();
+        ICoseSigningKeyProvider ordinaryProvider = ordinary.CreateProvider(configuration);
+        Assert.IsInstanceOfType<CoseSign1MessageFactory>(ordinary.CreateMessageFactory(ordinaryProvider));
+        ICoseSign1MessageFactory factory = combined.CreateMessageFactory(provider);
+        Assert.AreEqual(typeof(TransparentCoseSign1MessageFactory).FullName, factory.GetType().FullName);
         using RSA rsa = RSA.Create(2048);
         Mock<ICoseSigningKeyProvider> localKey = new();
         localKey.Setup(key => key.GetProtectedHeaders()).Returns(new CoseHeaderMap());
@@ -78,7 +80,7 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
 
         ICoseSigningKeyProvider provider = plugin.CreateProvider(configuration, logger: null, credential.Object);
 
-        Assert.IsInstanceOfType<ICoseSign1MessageFactoryProvider>(provider);
+        Assert.IsInstanceOfType<TransparentCoseSign1MessageFactory>(plugin.CreateMessageFactory(provider));
         Assert.AreSame(credential.Object, proxyCredential);
         credential.VerifyNoOtherCalls();
     }
@@ -91,8 +93,16 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
         configuration["aas-access-token"] = CachedAccessToken;
         AzureArtifactSigningMstCertificateProviderPlugin plugin = new((_, _) => new RecordingTransparencyClient(Receipt));
 
-        Assert.IsInstanceOfType<ICoseSign1MessageFactoryProvider>(plugin.CreateProvider(configuration));
+        Assert.IsInstanceOfType<TransparentCoseSign1MessageFactory>(plugin.CreateMessageFactory(plugin.CreateProvider(configuration)));
         Assert.IsNotNull(new AzureArtifactSigningCertificateProviderPlugin().CreateProvider(configuration));
+    }
+
+    [TestMethod]
+    public void CreateMessageFactory_RejectsKeysFromAnotherProvider()
+    {
+        AzureArtifactSigningMstCertificateProviderPlugin plugin = new();
+
+        Assert.ThrowsException<ArgumentException>(() => plugin.CreateMessageFactory(Mock.Of<ICoseSigningKeyProvider>()));
     }
 
     [DataTestMethod]
@@ -225,7 +235,7 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
         {
             Console.SetOut(stdout);
             byte[] payload = "payload"u8.ToArray();
-            ReadOnlyMemory<byte> result = await provider.CreateMessageFactory().CreateCoseSign1MessageBytesAsync(
+            ReadOnlyMemory<byte> result = await CreateFactory(provider).CreateCoseSign1MessageBytesAsync(
                 payload, provider, embedPayload, headerExtender: claims, signingOptions: signingOptions);
 
             Assert.IsNotNull(client.SubmittedData);
@@ -275,7 +285,7 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
         LocalSigningProvider provider = new(certificate, rsa, new RecordingTransparencyClient(Array.Empty<byte>(), seekableReceipt), configuration);
 
         CoseSigningException exception = await Assert.ThrowsExceptionAsync<CoseSigningException>(
-            async () => await provider.CreateMessageFactory().CreateCoseSign1MessageBytesAsync("payload"u8.ToArray(), provider));
+            async () => await CreateFactory(provider).CreateCoseSign1MessageBytesAsync("payload"u8.ToArray(), provider));
 
         StringAssert.Contains(exception.Message, "empty transparency receipt");
         Assert.IsFalse(File.Exists(outputPath));
@@ -292,7 +302,7 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
         LocalSigningProvider provider = new(certificate, rsa, client, configuration);
 
         CoseSigningException exception = await Assert.ThrowsExceptionAsync<CoseSigningException>(
-            async () => await provider.CreateMessageFactory().CreateCoseSign1MessageBytesAsync("payload"u8.ToArray(), provider));
+            async () => await CreateFactory(provider).CreateCoseSign1MessageBytesAsync("payload"u8.ToArray(), provider));
 
         Assert.AreSame(serviceFailure, exception.InnerException);
         Assert.IsNotNull(client.SubmittedData);
@@ -317,11 +327,16 @@ public class AzureArtifactSigningMstCertificateProviderPluginTests
         LocalSigningProvider provider = new(certificate, rsa, client, configuration);
 
         CoseSigningException exception = await Assert.ThrowsExceptionAsync<CoseSigningException>(
-            async () => await provider.CreateMessageFactory().CreateCoseSign1MessageBytesAsync(
+            async () => await CreateFactory(provider).CreateCoseSign1MessageBytesAsync(
                 "payload"u8.ToArray(), provider, cancellationToken: cancellation.Token));
 
         Assert.IsInstanceOfType<OperationCanceledException>(exception.InnerException);
         Assert.IsNotNull(client.SubmittedData);
+    }
+
+    private static ICoseSign1MessageFactory CreateFactory(AzureArtifactSigningMstSigningKeyProvider provider)
+    {
+        return new AzureArtifactSigningMstCertificateProviderPlugin().CreateMessageFactory(provider);
     }
 
     private static ConfigurationManager CreateConfiguration()

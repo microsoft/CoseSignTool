@@ -6,7 +6,6 @@ namespace CoseSignTool;
 using System.Security.Cryptography.Cose;
 using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Abstractions.Interfaces;
-using CoseSign1.Interfaces;
 
 /// <summary>
 /// Signs a file with a COSE signature based on passed in command line arguments.
@@ -373,11 +372,7 @@ public class SignCommand : CoseCommand
             using CancellationTokenSource timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(MaxWaitTime));
 
             // Generate the COSE signature asynchronously with cancellation support.
-            ICoseSign1MessageFactory messageFactory = string.IsNullOrWhiteSpace(CertProvider)
-                ? new CoseSign1MessageFactory()
-                : (PluginManager?.GetProvider(CertProvider)
-                    ?? throw new InvalidOperationException($"Certificate provider '{CertProvider}' is not available."))
-                    .CreateMessageFactory(signingKeyProvider);
+            CoseSign1MessageFactory messageFactory = new();
             CoseSign1MessageSigningOptions signingOptions = new()
             {
                 HashAlgorithm = HashAlgorithm,

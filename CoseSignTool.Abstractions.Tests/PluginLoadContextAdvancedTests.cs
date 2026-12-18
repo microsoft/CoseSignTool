@@ -93,9 +93,7 @@ public class PluginLoadContextAdvancedTests
         string[] sharedContracts = {
             "CoseSignTool.Abstractions",
             "CoseSign1.Abstractions",
-            "CoseSign1",
             "CoseSign1.Headers",
-            "System.Security.Cryptography.Cose",
         };
 
         foreach (string assemblyName in sharedContracts)
@@ -173,6 +171,7 @@ public class PluginLoadContextAdvancedTests
         string[] noLongerShared = {
             "CoseHandler",                                      // host-only static usage now
             "CoseIndirectSignature",                            // plugin-local
+            "CoseSign1",                                        // plugin-local concrete impl
             "CoseSign1.Certificates",                           // plugin-local; Phase 3 ISupportsScittCompliance handles cross-boundary
             "CoseSign1.Transparent.MST",                        // plugin-local; co-located with Azure SDK in plugin ALC
             "CoseSign1.Certificates.AzureArtifactSigning",      // plugin-local; co-located with Azure SDK in plugin ALC
@@ -199,7 +198,6 @@ public class PluginLoadContextAdvancedTests
             "CoseHandlerExtensions",
             "CoseIndirectSignatureV2",
             "CoseSignTool.Abstractions.Extras", // looks like an extension but is a different assembly
-            "System.Security.Cryptography.Cose.Extras",
         };
 
         foreach (string assemblyName in thirdPartyImpostors)

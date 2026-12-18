@@ -27,19 +27,15 @@ export MST_TOKEN="your-access-token"
 CoseSignTool mst_register --endpoint https://your-mst.azure.com --payload file.txt --signature file.txt.cose
 
 # Sign and register with MST through the Azure Artifact Signing plugin
-CoseSignTool sign --cert-provider azure-artifact-signing-mst --mst-instance-name your-mst \
+CoseSignTool aas_sign_mst_register --mst-instance-name your-mst \
     --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
     --aas-endpoint https://contoso.codesigning.azure.net/ \
     --aas-account-name MyAccount --aas-cert-profile-name MyProfile \
     --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
-    --payload file.txt --signature file.txt.cose --cwt-sub file.release \
+    --payload file.txt --signature file.txt.cose \
     --hash-algorithm SHA384 --rsa-signature-padding PSS \
     --cbor-protected-headers external-signatures=RAECAwQ=
 ```
-
-The combined provider inherits Artifact Signing and adds MST registration and receipt embedding.
-All standard `sign` options apply. The payload is detached by default; add `--ep` to embed it.
-This replaces the standalone `aas_sign_mst_register` command.
 
 **For Developers:**
 - See [PluginNamingConventions.md](PluginNamingConventions.md) for **naming requirements and auto-packaging**
@@ -296,12 +292,12 @@ CoseSignTool supports an extensible **Certificate Provider Plugin Architecture**
 Microsoft's cloud-based signing service providing managed certificates, FIPS 140-2 Level 3 HSM-backed signing, and seamless Azure integration.
 
 **Parameters:**
-* **--CertProvider**, **--cp** - Set to `azure-artifact-signing` to use Azure Artifact Signing, or `azure-artifact-signing-mst` to also register with MST and embed its receipt
+* **--CertProvider**, **--cp** - Set to `azure-artifact-signing` to use Azure Artifact Signing
 * **--aas-endpoint** - Azure Artifact Signing endpoint URL (e.g., `https://contoso.codesigning.azure.net`)
 * **--aas-account-name** - Azure Artifact Signing account name
 * **--aas-cert-profile-name** - Certificate profile name within the account
-* **--aas-access-token** - Optional already-acquired Artifact Signing bearer token, without the `Bearer` prefix. Reuses the exact token for signing and, with `azure-artifact-signing-mst`, MST proxy registration, without acquiring or refreshing tokens. The caller owns renewal. Token values are not logged, but CLI arguments may be visible in process listings and shell history.
-* **--aas-exclude-credentials** - Comma-separated credentials to exclude from the `DefaultAzureCredential` chain (e.g., `ManagedIdentityCredential`). May also be supplied as a JSON array under the `ExcludeCredentials` section. The combined provider shares one credential per provider creation without a global cache. Programmatic callers can pass an existing `TokenCredential` to either certificate provider; exclusions apply only when creating the default credential. See [DefaultAzureCredential](https://learn.microsoft.com/en-us/dotnet/api/azure.identity.defaultazurecredential?view=azure-dotnet) for credential-chain behavior and instance-reuse guidance.
+* **--aas-access-token** - Optional already-acquired Artifact Signing bearer token, without the `Bearer` prefix. Reuses the exact token for signing and, with `aas_sign_mst_register`, MST proxy registration, without acquiring or refreshing tokens. The caller owns renewal. Token values are not logged, but CLI arguments may be visible in process listings and shell history.
+* **--aas-exclude-credentials** - Comma-separated credentials to exclude from the `DefaultAzureCredential` chain (e.g., `ManagedIdentityCredential`). May also be supplied as a JSON array under the `ExcludeCredentials` section. The combined sign-and-register command shares one credential per invocation without a global cache. Programmatic callers can pass an existing `TokenCredential` to the command or certificate provider; exclusions apply only when creating the default credential. See [DefaultAzureCredential](https://learn.microsoft.com/en-us/dotnet/api/azure.identity.defaultazurecredential?view=azure-dotnet) for credential-chain behavior and instance-reuse guidance.
 
 **Authentication:**
 When neither an access token nor a programmatic credential is supplied, Azure Artifact Signing uses Azure DefaultAzureCredential, which automatically tries:

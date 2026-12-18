@@ -4,7 +4,6 @@
 namespace CoseSignTool.Abstractions;
 
 using CoseSign1.Abstractions.Interfaces;
-using CoseSign1.Interfaces;
 using Microsoft.Extensions.Configuration;
 
 /// <summary>
@@ -109,16 +108,6 @@ public interface ICertificateProviderPlugin
     /// </para>
     /// </remarks>
     ICoseSigningKeyProvider CreateProvider(IConfiguration configuration, IPluginLogger? logger = null);
-
-    /// <summary>
-    /// Creates the message factory to use with a signing key returned by this plugin.
-    /// </summary>
-    /// <param name="signingKeyProvider">The signing key provider created by this plugin.</param>
-    /// <returns>The message factory. Existing plugins default to ordinary COSE signing.</returns>
-    ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
-    {
-        return new CoseSign1.CoseSign1MessageFactory();
-    }
 
     /// <summary>
     /// Gets usage documentation for this certificate provider, including parameter descriptions

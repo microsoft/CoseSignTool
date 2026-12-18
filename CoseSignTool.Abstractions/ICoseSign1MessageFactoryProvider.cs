@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-namespace CoseSign1.Interfaces;
+namespace CoseSignTool.Abstractions;
+
+using CoseSign1.Interfaces;
 
 /// <summary>
 /// Optional signing-key-provider capability for supplying the factory used for a signing operation.

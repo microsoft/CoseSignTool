@@ -106,15 +106,16 @@ public class PluginLoadContext : AssemblyLoadContext
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             // Plugin contracts: ICoseSignToolPlugin, IPluginCommand, ICertificateProviderPlugin,
-            // IPluginLogger, PluginExitCode, CoseHeaderHelper, CoseHeaderDto<T>.
+            // IPluginLogger, PluginExitCode, CoseHeaderHelper, CoseHeaderDto<T>,
+            // ICoseSign1MessageFactoryProvider.
             "CoseSignTool.Abstractions",
 
             // Cose contracts: ICoseSigningKeyProvider (returned by ICertificateProviderPlugin),
             // ISupportsScittCompliance (host capability check on plugin-returned providers).
             "CoseSign1.Abstractions",
 
-            // ICoseSign1MessageFactoryProvider returns ICoseSign1MessageFactory; signing options
-            // cross the same boundary when the host invokes the plugin-supplied factory.
+            // ICoseSign1MessageFactory and its signing options cross the host/plugin boundary
+            // when the host invokes a plugin-supplied factory.
             "CoseSign1",
 
             // ICoseSigningKeyProvider.GetProtectedHeaders/GetUnProtectedHeaders return CoseHeaderMap.

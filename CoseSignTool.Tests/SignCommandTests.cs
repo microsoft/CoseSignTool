@@ -5,12 +5,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography.Cose;
-using CoseSign1;
-using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Certificates.Exceptions;
 using CoseSign1.Certificates.Extensions;
 using CoseSign1.Headers.Extensions;
-using CoseSign1.Interfaces;
 using CoseSign1.Abstractions.Interfaces;
 using CoseSignTool.Abstractions;
 using Microsoft.Extensions.Configuration;
@@ -222,86 +219,18 @@ public class SignCommandTests
         }
     }
 
-    [DataTestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void SignWithPluginFactory_UsesSelectedFactoryAndDoesNotWriteOnFailure(bool fail)
-    {
-        string payloadFile = FileSystemUtils.GeneratePayloadFile();
-        string signatureFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
-        X509Certificate2CoseSigningKeyProvider keyProvider = new(SelfSignedCert);
-        HashSelectionCertificateProviderPlugin plugin = new(keyProvider, fail);
-        CertificateProviderPluginManager manager = new();
-        manager.RegisterPlugin(plugin);
-        string[] args =
-        [
-            "sign", "--payload", payloadFile, "--sig", signatureFile, "--cp", plugin.ProviderName,
-            "--ep", "true", "--cwt-sub", "artifact.release", "--hash-algorithm", "SHA384", "--rsa-padding", "PKCS1"
-        ];
-
-        try
-        {
-            Microsoft.Extensions.Configuration.CommandLine.CommandLineConfigurationProvider configuration =
-                CoseCommand.LoadCommandLineArgs(args, SignCommand.Options, out string? badArg)!;
-            badArg.Should().BeNull();
-            SignCommand command = new(configuration);
-            command.SetCertificateProviderPluginManager(manager);
-
-            ExitCode result = command.Run();
-
-            plugin.FactoryRequested.Should().BeTrue();
-            if (fail)
-            {
-                result.Should().Be(ExitCode.InvalidArgumentValue);
-                File.Exists(signatureFile).Should().BeFalse();
-            }
-            else
-            {
-                result.Should().Be(ExitCode.Success);
-                CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signatureFile));
-                message.ProtectedHeaders[CoseHeaderLabel.Algorithm].GetValueAsInt32().Should().Be(-258);
-                message.TryGetCwtClaims(out CoseSign1.Headers.CwtClaims? claims).Should().BeTrue();
-                claims!.Subject.Should().Be("artifact.release");
-                using RSA publicKey = SelfSignedCert.GetRSAPublicKey()!;
-                message.VerifyEmbedded(publicKey).Should().BeTrue();
-            }
-        }
-        finally
-        {
-            CleanupFile(payloadFile);
-            CleanupFile(signatureFile);
-        }
-    }
-
     private sealed class HashSelectionCertificateProviderPlugin : ICertificateProviderPlugin
     {
         private readonly ICoseSigningKeyProvider provider;
-        private readonly bool fail;
 
-        internal HashSelectionCertificateProviderPlugin(ICoseSigningKeyProvider provider, bool fail = false)
-        {
-            this.provider = provider;
-            this.fail = fail;
-        }
+        internal HashSelectionCertificateProviderPlugin(ICoseSigningKeyProvider provider) => this.provider = provider;
 
-        public bool FactoryRequested { get; private set; }
         public string ProviderName => "test-hash-provider";
         public string Description => "Test provider that does not read the configured hash algorithm.";
         public IDictionary<string, string> GetProviderOptions() => new Dictionary<string, string>();
         public bool CanCreateProvider(IConfiguration configuration) => true;
         public ICoseSigningKeyProvider CreateProvider(IConfiguration configuration, IPluginLogger? logger = null) => provider;
         public string GetUsageDocumentation() => Description;
-
-        public ICoseSign1MessageFactory CreateMessageFactory(ICoseSigningKeyProvider signingKeyProvider)
-        {
-            this.FactoryRequested = true;
-            if (this.fail)
-            {
-                throw new CoseSigningException("The selected factory could not be created.");
-            }
-
-            return new CoseSign1MessageFactory();
-        }
     }
 
     private sealed class Sha256OnlySigningKeyProvider : X509Certificate2CoseSigningKeyProvider

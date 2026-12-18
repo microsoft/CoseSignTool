@@ -27,15 +27,18 @@ export MST_TOKEN="your-access-token"
 CoseSignTool mst_register --endpoint https://your-mst.azure.com --payload file.txt --signature file.txt.cose
 
 # Sign and register with MST through the Azure Artifact Signing plugin
-CoseSignTool aas_sign_mst_register --mst-instance-name your-mst \
+CoseSignTool sign-mst --mst-instance-name your-mst \
     --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
     --aas-endpoint https://contoso.codesigning.azure.net/ \
     --aas-account-name MyAccount --aas-cert-profile-name MyProfile \
     --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
-    --payload file.txt --signature file.txt.cose \
+    --payload file.txt --signature file.txt.cose --cwt-sub software.release \
     --hash-algorithm SHA384 --rsa-signature-padding PSS \
     --cbor-protected-headers external-signatures=RAECAwQ=
 ```
+
+`aas_sign_mst_register` remains available as a compatible alias for `sign-mst`.
+The combined workflow is owned by the plugin and does not change ordinary `sign`.
 
 **For Developers:**
 - See [PluginNamingConventions.md](PluginNamingConventions.md) for **naming requirements and auto-packaging**

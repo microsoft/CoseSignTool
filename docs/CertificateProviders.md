@@ -304,67 +304,26 @@ factory even when a certificate-provider plugin defaults to SHA256. With RSA, SH
 with PSS padding or RS512 with PKCS1 padding. A hash not advertised by a provider's
 `ISupportsHashAlgorithms` capability is rejected explicitly instead of silently using its default.
 
-#### Normal signing with an MST-transparent factory
-
-Select `azure-artifact-signing-mst` to use Artifact Signing and attach an MST receipt through the
-normal `sign` pipeline:
-
-```bash
-CoseSignTool sign --cert-provider azure-artifact-signing-mst \
-  --aas-endpoint https://contoso.codesigning.azure.net/ \
-  --aas-account-name ContosoAccount --aas-cert-profile-name ContosoProfile \
-  --mst-instance-name your-mst --proxy-endpoint https://myproxy.example.com/ \
-  --payload artifact.bin --sf artifact.cose --ep \
-  --cwt-sub software.release --hash-algorithm SHA384 --rsa-signature-padding PSS \
-  --timeout 120 --wait 180 --output registration-result.json
-```
-
-`SignCommand.Run()` still handles input, all normal signing options and aliases, CWT claims, headers,
-and file/pipe output. Its only integration change is obtaining `ICoseSign1MessageFactory` from the
-selected certificate plugin instead of always constructing the ordinary factory.
-
-The Artifact Signing plugin directly returns `CoseSign1.Transparent.TransparentCoseSign1MessageFactory`
-through `ICertificateProviderPlugin.CreateMessageFactory`. That factory creates the ordinary signature,
-then invokes the existing `TransparencyService` abstraction before returning the final COSE bytes.
-The plugin's service registers through the Artifact Signing MST proxy and attaches the receipt.
-The host consumes the returned bytes directly: there is no second signing pass or plugin-command routing.
-Ordinary COSE signing does not require or orchestrate receipts.
-
-Existing certificate plugins inherit an ordinary factory through the new default interface method.
-The ordinary Artifact Signing provider also keeps its ordinary factory. `CoseSignTool.cs` dispatch and
-the standalone `aas_sign_mst_register` command are unchanged.
-
-Programmatic callers use the same factory contract:
-
-```csharp
-ICertificateProviderPlugin plugin = new AzureArtifactSigningMstCertificateProviderPlugin();
-ICoseSigningKeyProvider key = plugin.CreateProvider(configuration);
-ICoseSign1MessageFactory factory = plugin.CreateMessageFactory(key);
-ReadOnlyMemory<byte> statement = await factory.CreateCoseSign1MessageBytesAsync(payload, key);
-```
-
-This provider inherits normal `sign` defaults: payloads are **detached** unless `--ep` is specified.
-`--mst-instance-name` and `--proxy-endpoint` are required in addition to the Artifact Signing settings.
-`--timeout` bounds registration; normal `--wait` bounds the complete signing operation.
-Optional `--output` writes separate registration-result JSON and cannot overwrite the payload or signature.
-`--correlation-id` is forwarded to the proxy. The legacy `--signature` and dashed CBOR-header spellings
-are accepted as aliases for the normal sign options.
-Registration failure fails signing without writing an ordinary-signature fallback.
-
 #### Signing and registering with MST through Azure Artifact Signing
 
-The Azure Artifact Signing plugin also provides `aas_sign_mst_register`. This command signs the
-payload with Azure Artifact Signing, sends the original embedded-payload COSE Sign1 statement to the
+The Azure Artifact Signing plugin provides `sign-mst`, with `aas_sign_mst_register` retained as a
+compatible alias. This command signs the
+payload with Azure Artifact Signing, sends the original COSE Sign1 statement to the
 Azure Artifact Signing MST proxy, embeds the returned receipt in unprotected header `394`, and writes
 the resulting transparent statement. If registration fails, no statement is written. The generic MST
 plugin and its `mst_register` command are unchanged.
 
 The plugin owns the complete sign-and-register workflow. It obtains the Artifact Signing key provider,
-creates the embedded COSE Sign1 statement through the shared CoseSign1 factory, and uses the same
-generic hash, RSA padding, and CBOR-header helpers as other signing commands.
+uses `TransparentCoseSign1MessageFactory` to create the signed statement and register it through the
+Artifact Signing transparency adapter, and uses the existing
+header extenders for custom headers and CWT claims. The normal `sign` command, certificate-provider
+interface, ordinary Artifact Signing provider, and shared plugin loader are unchanged.
+This is a plugin command, not `sign --cert-provider azure-artifact-signing-mst`.
+It embeds the payload by default to preserve its existing behavior; `--ep false` requests a detached
+statement. MST endpoint policy still determines which statements it accepts.
 
 ```bash
-CoseSignTool aas_sign_mst_register \
+CoseSignTool sign-mst \
   --mst-instance-name your-mst \
   --proxy-endpoint https://api-canary.northcentralus.codesigning.azure.net/ \
   --aas-endpoint https://contoso.codesigning.azure.net/ \
@@ -373,6 +332,7 @@ CoseSignTool aas_sign_mst_register \
   --aas-exclude-credentials ManagedIdentityCredential,VisualStudioCredential \
   --payload artifact.bin \
   --signature artifact.cose \
+  --cwt-sub software.release \
   --hash-algorithm SHA384 \
   --rsa-signature-padding PSS \
   --cbor-protected-headers external-signatures=RAECAwQ= \
@@ -390,12 +350,22 @@ CoseSignTool aas_sign_mst_register \
 | `--signature` | Yes | Output path for the transparent COSE Sign1 statement containing the receipt. |
 | `--hash-algorithm` | No | Generic signing hash: SHA256, SHA384, or SHA512. |
 | `--rsa-signature-padding` | No | Generic RSA padding: PSS or PKCS1. |
+| `--cwt-iss`, `--CwtIssuer` | No | Override the CWT issuer. |
+| `--cwt-sub`, `--CwtSubject` | No | Override the CWT subject. |
+| `--cwt-aud`, `--CwtAudience` | No | Set the CWT audience. |
+| `--cwt`, `--CwtClaims` | No | Custom claim in `label:value` format. Supports integer labels and `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `cti`; time claims accept date/time strings or Unix timestamps. For multiple claims, use indexed configuration entries such as `CwtClaims:0` and `CwtClaims:1`; repeating one CLI switch retains its last value. |
+| `--ep`, `--EmbedPayload` | No | Embed the payload; defaults to `true`. |
+| `--scitt`, `--EnableScittCompliance` | No | Enable automatic SCITT claims; defaults to `true`. Explicit CWT claims still apply when disabled. |
 | `--cbor-protected-headers` | No | Generic protected headers whose values are base64-encoded complete CBOR data items. |
 | `--cbor-unprotected-headers` | No | Generic unprotected headers whose values are base64-encoded complete CBOR data items. |
 | `--output` | No | JSON output file containing the transparency receipt. |
 | `--timeout` | No | Combined signing and MST registration timeout in seconds; defaults to 60. |
 | `--correlation-id` | No | Correlation ID sent to Azure Artifact Signing. |
 | `--aas-exclude-credentials` | No | Credentials excluded from the shared Artifact Signing credential chain. |
+
+The command also exposes the existing `CoseHeaderHelper` integer/string header-file and inline-header
+options. Signing aliases such as `--sf`, `--ha`, `--rsp`, `--cbph`, and `--cbuh` are accepted.
+Certificate-store, PFX, and PEM options do not apply to this Artifact Signing command.
 
 The tested MST profile accepts SHA-384 with PSS, producing PS384 (`-38`). SHA-384 with PKCS#1
 produces RS384 (`-258`), which the tested MST endpoint rejects as unsupported.

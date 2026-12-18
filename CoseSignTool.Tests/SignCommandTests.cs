@@ -5,9 +5,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography.Cose;
+using CoseSign1;
+using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Certificates.Exceptions;
 using CoseSign1.Certificates.Extensions;
 using CoseSign1.Headers.Extensions;
+using CoseSign1.Interfaces;
 using CoseSign1.Abstractions.Interfaces;
 using CoseSignTool.Abstractions;
 using Microsoft.Extensions.Configuration;
@@ -216,6 +219,74 @@ public class SignCommandTests
         {
             CleanupFile(payloadFile);
             CleanupFile(signatureFile);
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SignWithPluginFactory_UsesSelectedFactoryAndDoesNotWriteOnFailure(bool fail)
+    {
+        string payloadFile = FileSystemUtils.GeneratePayloadFile();
+        string signatureFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
+        FactorySelectingSigningKeyProvider keyProvider = new(SelfSignedCert, fail);
+        HashSelectionCertificateProviderPlugin plugin = new(keyProvider);
+        CertificateProviderPluginManager manager = new();
+        manager.RegisterPlugin(plugin);
+        string[] args =
+        [
+            "sign", "--payload", payloadFile, "--sig", signatureFile, "--cp", plugin.ProviderName,
+            "--ep", "true", "--cwt-sub", "artifact.release", "--hash-algorithm", "SHA384", "--rsa-padding", "PKCS1"
+        ];
+
+        try
+        {
+            Microsoft.Extensions.Configuration.CommandLine.CommandLineConfigurationProvider configuration =
+                CoseCommand.LoadCommandLineArgs(args, SignCommand.Options, out string? badArg)!;
+            badArg.Should().BeNull();
+            SignCommand command = new(configuration);
+            command.SetCertificateProviderPluginManager(manager);
+
+            ExitCode result = command.Run();
+
+            keyProvider.FactoryRequested.Should().BeTrue();
+            if (fail)
+            {
+                result.Should().Be(ExitCode.InvalidArgumentValue);
+                File.Exists(signatureFile).Should().BeFalse();
+            }
+            else
+            {
+                result.Should().Be(ExitCode.Success);
+                CoseSign1Message message = CoseMessage.DecodeSign1(File.ReadAllBytes(signatureFile));
+                message.ProtectedHeaders[CoseHeaderLabel.Algorithm].GetValueAsInt32().Should().Be(-258);
+                message.TryGetCwtClaims(out CoseSign1.Headers.CwtClaims? claims).Should().BeTrue();
+                claims!.Subject.Should().Be("artifact.release");
+                using RSA publicKey = SelfSignedCert.GetRSAPublicKey()!;
+                message.VerifyEmbedded(publicKey).Should().BeTrue();
+            }
+        }
+        finally
+        {
+            CleanupFile(payloadFile);
+            CleanupFile(signatureFile);
+        }
+    }
+
+    private sealed class FactorySelectingSigningKeyProvider(X509Certificate2 certificate, bool fail)
+        : X509Certificate2CoseSigningKeyProvider(certificate), ICoseSign1MessageFactoryProvider
+    {
+        public bool FactoryRequested { get; private set; }
+
+        public ICoseSign1MessageFactory CreateMessageFactory()
+        {
+            this.FactoryRequested = true;
+            if (fail)
+            {
+                throw new CoseSigningException("The selected factory could not be created.");
+            }
+
+            return new CoseSign1MessageFactory();
         }
     }
 

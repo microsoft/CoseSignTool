@@ -46,6 +46,7 @@
     </ItemGroup>
     <ItemGroup>
       <ProjectReference Include="..\CoseSign1.Abstractions\CoseSign1.Abstractions.csproj" />
+      <ProjectReference Include="..\CoseSign1\CoseSign1.csproj" />
     </ItemGroup>
 
 </Project>

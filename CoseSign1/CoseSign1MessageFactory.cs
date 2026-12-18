@@ -73,10 +73,9 @@ public sealed class CoseSign1MessageFactory : ICoseSign1MessageFactory
         CoseSigner signer = GetSigner(signingKeyProvider, contentType, headerExtender, signingOptions);
         ThrowIfEmpty(payload);
 
-        ReadOnlyMemory<byte> statement = embedPayload ?
+        return embedPayload ?
             CoseSign1Message.SignEmbedded(payload.ToArray(), signer) :
             CoseSign1Message.SignDetached(payload.ToArray(), signer);
-        return ProcessSignature(statement, signingKeyProvider);
     }
 
     /// <inheritdoc/>
@@ -91,20 +90,9 @@ public sealed class CoseSign1MessageFactory : ICoseSign1MessageFactory
         CoseSigner signer = GetSigner(signingKeyProvider, contentType, headerExtender, signingOptions);
         ThrowIfEmpty(payload);
 
-        ReadOnlyMemory<byte> statement = embedPayload ?
+        return embedPayload ?
             CoseSign1Message.SignEmbedded(GetPayloadBytesFromStream(payload), signer) :
             Task.Run(() => CoseSign1Message.SignDetachedAsync(payload, signer)).ConfigureAwait(false).GetAwaiter().GetResult();
-        return ProcessSignature(statement, signingKeyProvider);
-    }
-
-    private static ReadOnlyMemory<byte> ProcessSignature(
-        ReadOnlyMemory<byte> statement,
-        ICoseSigningKeyProvider signingKeyProvider)
-    {
-        return signingKeyProvider is ICoseSign1MessageProcessor processor
-            ? Task.Run(() => processor.ProcessSignatureAsync(statement, CancellationToken.None))
-                .ConfigureAwait(false).GetAwaiter().GetResult()
-            : statement;
     }
 
     // Generate a CoseSigner object from the SigningKeyProvider, content type, and HeaderExtender
@@ -263,11 +251,8 @@ public sealed class CoseSign1MessageFactory : ICoseSign1MessageFactory
         ThrowIfEmpty(payload);
 
         // Wrap in Task.Run with cancellation token to enable cancellation support
-        ReadOnlyMemory<byte> statement = embedPayload ?
+        return embedPayload ?
             await Task.Run(() => CoseSign1Message.SignEmbedded(GetPayloadBytesFromStream(payload), signer), cancellationToken).ConfigureAwait(false) :
             await Task.Run(async () => await CoseSign1Message.SignDetachedAsync(payload, signer).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
-        return signingKeyProvider is ICoseSign1MessageProcessor processor
-            ? await processor.ProcessSignatureAsync(statement, cancellationToken).ConfigureAwait(false)
-            : statement;
     }
 }

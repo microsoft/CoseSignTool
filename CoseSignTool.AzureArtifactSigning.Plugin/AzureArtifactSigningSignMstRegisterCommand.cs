@@ -15,6 +15,7 @@ using Azure.Core;
 using CoseSign1;
 using CoseSign1.Abstractions.Exceptions;
 using CoseSign1.Abstractions.Interfaces;
+using CoseSign1.Headers;
 using CoseSign1.Transparent.Extensions;
 using CoseSignTool.Abstractions;
 using CoseSignTool.Abstractions.Helpers;
@@ -29,6 +30,28 @@ using AuthenticationFailedException = IdentityAlias::Azure.Identity.Authenticati
 public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBase
 {
     private static readonly JsonSerializerOptions ResultJsonOptions = new() { WriteIndented = true };
+    private static readonly Dictionary<string, string> SigningAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["PayloadFile"] = "payload",
+        ["SignatureFile"] = "signature",
+        ["sf"] = "signature",
+        ["cty"] = "ContentType",
+        ["HashAlgorithm"] = "hash-algorithm",
+        ["ha"] = "hash-algorithm",
+        ["RsaSignaturePadding"] = "rsa-signature-padding",
+        ["rsa-padding"] = "rsa-signature-padding",
+        ["rsp"] = "rsa-signature-padding",
+        ["CborProtectedHeaders"] = "cbor-protected-headers",
+        ["cbph"] = "cbor-protected-headers",
+        ["CborUnProtectedHeaders"] = "cbor-unprotected-headers",
+        ["cbuh"] = "cbor-unprotected-headers",
+        ["cwt-iss"] = "CwtIssuer",
+        ["cwt-sub"] = "CwtSubject",
+        ["cwt-aud"] = "CwtAudience",
+        ["cwt"] = "CwtClaims",
+        ["ep"] = "EmbedPayload",
+        ["scitt"] = "EnableScittCompliance",
+    };
 
     private readonly Func<Uri, TokenCredential, TransparencyClient> transparencyClientFactory;
     private readonly Func<Stream> openStandardInput;
@@ -86,6 +109,8 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         "--aas-endpoint <aas-signing-url> --aas-account-name <name> --aas-cert-profile-name <name> " +
         "[--payload <file|->] --signature <statement-output-file> [--output <result-file>] " +
         "[--ContentType <media-type>] " +
+        "[--cwt-iss <issuer>] [--cwt-sub <subject>] [--cwt-aud <audience>] [--cwt <label:value>] " +
+        "[--ep <true|false>] [--scitt <true|false>] " +
         "[--hash-algorithm <SHA256|SHA384|SHA512>] [--rsa-signature-padding <PSS|PKCS1>] " +
         "[--cbor-protected-headers <label=base64-cbor>] " +
         "[--timeout <seconds>] [--correlation-id <id>] [--aas-access-token <token>] [--aas-exclude-credentials <names>]";
@@ -113,13 +138,33 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 ["cty"] = "Alias for --ContentType",
                 ["hash-algorithm"] = "The hash algorithm to use (SHA256, SHA384, or SHA512; default: SHA256)",
                 ["rsa-signature-padding"] = "The RSA signature padding to use (PSS or PKCS1; default: PSS)",
+                ["CwtIssuer"] = "Override the CWT issuer claim",
+                ["CwtSubject"] = "Override the CWT subject claim",
+                ["CwtAudience"] = "Set the CWT audience claim",
+                ["CwtClaims"] = "Custom CWT claim in label:value format; indexed configuration entries are also supported",
+                ["EmbedPayload"] = "Embed the payload in the statement (default: true, preserving this command's behavior)",
+                ["EnableScittCompliance"] = "Add automatic SCITT claims (default: true); explicit CWT claims still apply when false",
                 ["cbor-protected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-protected-headers"],
                 ["cbor-unprotected-headers"] = CoseHeaderHelper.HeaderOptions["cbor-unprotected-headers"],
             };
 
+            foreach (KeyValuePair<string, string> option in CoseHeaderHelper.HeaderOptions)
+            {
+                options[option.Key] = option.Value;
+            }
+
+            foreach (KeyValuePair<string, string> alias in SigningAliases)
+            {
+                options[alias.Key] = $"Alias for --{alias.Value}";
+            }
+
             return options;
         }
     }
+
+    /// <inheritdoc/>
+    public override IReadOnlyCollection<string> BooleanOptions =>
+        new[] { "EmbedPayload", "ep", "EnableScittCompliance", "scitt" };
 
     /// <inheritdoc/>
     public override Task<PluginExitCode> ExecuteAsync(
@@ -148,6 +193,8 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     {
         try
         {
+            using ConfigurationManager signingConfiguration = CreateSigningConfiguration(configuration);
+            configuration = signingConfiguration;
             string mstInstanceName = GetRequiredNonWhitespaceValue(configuration, "mst-instance-name");
             string proxyEndpoint = GetRequiredNonWhitespaceValue(configuration, "proxy-endpoint");
             string aasEndpoint = GetRequiredNonWhitespaceValue(configuration, "aas-endpoint");
@@ -205,7 +252,7 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
                 return PluginExitCode.InvalidArgumentValue;
             }
 
-            ICoseHeaderExtender? headerExtender = CoseHeaderHelper.CreateHeaderExtender(configuration);
+            ICoseHeaderExtender? headerExtender = CreateSigningHeaders(configuration);
 
             using CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(timeoutSeconds));
             using CancellationTokenSource linkedCts =
@@ -380,6 +427,11 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
     {
         AzureArtifactSigningCertificateProviderPlugin providerPlugin = new();
         ICoseSigningKeyProvider signingKeyProvider = providerPlugin.CreateProvider(configuration, logger, credential);
+        if (signingKeyProvider is ISupportsScittCompliance scittProvider)
+        {
+            scittProvider.EnableScittCompliance = bool.Parse(configuration["EnableScittCompliance"]!);
+        }
+
         CoseSign1MessageFactory messageFactory = new();
         CoseSign1MessageSigningOptions signingOptions = new()
         {
@@ -390,11 +442,148 @@ public sealed class AzureArtifactSigningSignMstRegisterCommand : PluginCommandBa
         return await messageFactory.CreateCoseSign1MessageBytesAsync(
             payload,
             signingKeyProvider,
-            embedPayload: true,
+            embedPayload: bool.Parse(configuration["EmbedPayload"]!),
             contentType: contentType,
             headerExtender: headerExtender,
             cancellationToken: cancellationToken,
             signingOptions: signingOptions).ConfigureAwait(false);
+    }
+
+    private static ConfigurationManager CreateSigningConfiguration(IConfiguration configuration)
+    {
+        Dictionary<string, string?> values = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> alias in SigningAliases)
+        {
+            if (configuration[alias.Value] is null && configuration[alias.Key] is string value)
+            {
+                values[alias.Value] = value;
+            }
+        }
+
+        foreach (string name in new[] { "EmbedPayload", "EnableScittCompliance" })
+        {
+            string value = configuration[name] ?? values.GetValueOrDefault(name) ?? bool.TrueString;
+            if (!bool.TryParse(value, out bool parsed))
+            {
+                throw new ArgumentException($"The --{name} option must be true or false.", nameof(configuration));
+            }
+
+            values[name] = parsed.ToString();
+        }
+
+        ConfigurationManager result = new();
+        result.AddInMemoryCollection(configuration.AsEnumerable()).AddInMemoryCollection(values);
+        return result;
+    }
+
+    private static ICoseHeaderExtender? CreateSigningHeaders(IConfiguration configuration)
+    {
+        ICoseHeaderExtender? headers = CoseHeaderHelper.CreateHeaderExtender(configuration);
+        string? issuer = configuration["CwtIssuer"];
+        string? subject = configuration["CwtSubject"];
+        string? audience = configuration["CwtAudience"];
+        List<string> claims = new();
+        if (!string.IsNullOrWhiteSpace(configuration["CwtClaims"]))
+        {
+            claims.Add(configuration["CwtClaims"]!);
+        }
+
+        foreach (IConfigurationSection claim in configuration.GetSection("CwtClaims").GetChildren())
+        {
+            if (!string.IsNullOrWhiteSpace(claim.Value))
+            {
+                claims.Add(claim.Value);
+            }
+        }
+
+        if (issuer is null && subject is null && audience is null && claims.Count == 0)
+        {
+            return headers;
+        }
+
+        CWTClaimsHeaderExtender cwt = new();
+        if (issuer is not null)
+        {
+            cwt.SetIssuer(issuer);
+        }
+
+        if (subject is not null)
+        {
+            cwt.SetSubject(subject);
+        }
+
+        if (audience is not null)
+        {
+            cwt.SetAudience(audience);
+        }
+
+        foreach (string claim in claims)
+        {
+            string[] parts = claim.Split(':', 2);
+            if (parts.Length != 2)
+            {
+                throw new ArgumentException($"Invalid CWT claim '{claim}'. Expected label:value.", nameof(configuration));
+            }
+
+            string label = parts[0].Trim();
+            string value = parts[1];
+            if (int.TryParse(label, out int numericLabel))
+            {
+                cwt.SetCustomClaim(numericLabel, long.TryParse(value, out long number) ? number : (object)value);
+                continue;
+            }
+
+            switch (label.ToLowerInvariant())
+            {
+                case "iss":
+                case "issuer":
+                    cwt.SetIssuer(value);
+                    break;
+                case "sub":
+                case "subject":
+                    cwt.SetSubject(value);
+                    break;
+                case "aud":
+                case "audience":
+                    cwt.SetAudience(value);
+                    break;
+                case "exp":
+                case "expirationtime":
+                    cwt.SetExpirationTime(ParseCwtTime(value));
+                    break;
+                case "nbf":
+                case "notbefore":
+                    cwt.SetNotBefore(ParseCwtTime(value));
+                    break;
+                case "iat":
+                case "issuedat":
+                    cwt.SetIssuedAt(ParseCwtTime(value));
+                    break;
+                case "cti":
+                case "cwtid":
+                    cwt.SetCWTID(System.Text.Encoding.UTF8.GetBytes(value));
+                    break;
+                default:
+                    throw new ArgumentException($"Unknown CWT claim '{label}'. Use an integer label or iss, sub, aud, exp, nbf, iat, cti.", nameof(configuration));
+            }
+        }
+
+        return headers is null ? cwt : new ChainedCoseHeaderExtender(new[] { headers, cwt });
+    }
+
+    private static long ParseCwtTime(string value)
+    {
+        if (DateTimeOffset.TryParse(value, out DateTimeOffset date))
+        {
+            return date.ToUnixTimeSeconds();
+        }
+
+        if (long.TryParse(value, out long timestamp))
+        {
+            return timestamp;
+        }
+
+        throw new ArgumentException($"Invalid CWT time '{value}'. Expected a date/time or Unix timestamp.", nameof(value));
     }
 
     private static TransparencyClient CreateTransparencyClient(

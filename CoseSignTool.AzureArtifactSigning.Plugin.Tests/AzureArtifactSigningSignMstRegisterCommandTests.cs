@@ -10,6 +10,7 @@ using Azure;
 using Azure.ArtifactSigning.MST;
 using Azure.Core;
 using CoseSign1.Abstractions.Interfaces;
+using CoseSign1.Headers;
 using CoseSign1.Transparent.Extensions;
 using CoseSignTool.Abstractions;
 using CoseSignTool.AzureArtifactSigning.Plugin;
@@ -84,6 +85,128 @@ public class AzureArtifactSigningSignMstRegisterCommandTests
         Assert.IsTrue(command.Options.ContainsKey("rsa-signature-padding"));
         Assert.IsTrue(command.Options.ContainsKey("cbor-protected-headers"));
         Assert.IsTrue(command.Options.ContainsKey("cbor-unprotected-headers"));
+    }
+
+    [DataTestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task ExecuteAsync_WithSigningOptions_SignsClaimsBeforeRegistration(bool aliases, bool embedPayload)
+    {
+        using RSA rsa = RSA.Create(2048);
+        Mock<ICoseSigningKeyProvider> key = new(MockBehavior.Strict);
+        key.Setup(provider => provider.GetProtectedHeaders()).Returns(new CoseHeaderMap());
+        key.Setup(provider => provider.GetUnProtectedHeaders()).Returns(new CoseHeaderMap());
+        key.Setup(provider => provider.HashAlgorithm).Returns(HashAlgorithmName.SHA256);
+        key.Setup(provider => provider.GetRSAKey(It.IsAny<bool>())).Returns(rsa);
+        byte[] payloadBytes = "release payload"u8.ToArray();
+        byte[] receiptBytes = { 0xD8, 0x63, 0x81, 0x01 };
+        string signaturePath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
+        RecordingTransparencyClient client = new(receiptBytes);
+        AzureArtifactSigningSignMstRegisterCommand command = new(
+            (_, _) => client,
+            async (payload, configuration, _, _, contentType, hash, padding, headers, token) =>
+            {
+                Assert.AreEqual(bool.FalseString, configuration["EnableScittCompliance"]);
+                CoseSign1.CoseSign1MessageFactory factory = new();
+                return await factory.CreateCoseSign1MessageBytesAsync(
+                    payload, key.Object, bool.Parse(configuration["EmbedPayload"]!), contentType, headers, token,
+                    new CoseSign1.CoseSign1MessageSigningOptions { HashAlgorithm = hash, RsaSignaturePadding = padding });
+            },
+            () => new MemoryStream(payloadBytes, writable: false));
+        Dictionary<string, string?> options = new()
+        {
+            [aliases ? "cwt-iss" : "CwtIssuer"] = "release-issuer",
+            [aliases ? "cwt-sub" : "CwtSubject"] = "software.release",
+            [aliases ? "cwt-aud" : "CwtAudience"] = "release-audience",
+            [aliases ? "cwt" : "CwtClaims"] = "43:custom-value",
+            [aliases ? "ep" : "EmbedPayload"] = embedPayload.ToString(),
+            [aliases ? "scitt" : "EnableScittCompliance"] = "false",
+            [aliases ? "ha" : "hash-algorithm"] = "SHA384",
+            [aliases ? "rsp" : "rsa-signature-padding"] = "PSS",
+            [aliases ? "cbph" : "cbor-protected-headers"] = "external-signatures=RAECAwQ=",
+        };
+        foreach (string option in options.Keys)
+        {
+            Assert.IsTrue(command.Options.ContainsKey(option), $"Missing command option: {option}");
+        }
+
+        IConfigurationRoot configuration = new ConfigurationBuilder()
+            .AddConfiguration(CreateConfiguration(null, signaturePath))
+            .AddInMemoryCollection(options)
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CwtClaims:0"] = "42:9223372036854775807",
+                ["CwtClaims:1"] = "exp:2030-01-01T00:00:00Z",
+                ["CwtClaims:2"] = "cti:release-id",
+            })
+            .Build();
+
+        try
+        {
+            Assert.AreEqual(PluginExitCode.Success, await command.ExecuteAsync(configuration));
+            Assert.IsNotNull(client.SubmittedData);
+            CoseSign1Message submitted = CoseMessage.DecodeSign1(client.SubmittedData);
+            CoseSign1Message result = CoseMessage.DecodeSign1(await File.ReadAllBytesAsync(signaturePath));
+            Assert.AreEqual(-38, result.ProtectedHeaders[CoseHeaderLabel.Algorithm].GetValueAsInt32());
+            CwtClaims claims = CwtClaims.FromCborBytes(result.ProtectedHeaders[new CoseHeaderLabel(15)].EncodedValue.ToArray());
+            Assert.AreEqual("release-issuer", claims.Issuer);
+            Assert.AreEqual("software.release", claims.Subject);
+            Assert.AreEqual("release-audience", claims.Audience);
+            Assert.AreEqual(long.MaxValue, claims.CustomClaims[42]);
+            Assert.AreEqual("custom-value", claims.CustomClaims[43]);
+            Assert.AreEqual(DateTimeOffset.Parse("2030-01-01T00:00:00Z"), claims.ExpirationTime);
+            CollectionAssert.AreEqual("release-id"u8.ToArray(), claims.CwtId);
+            CollectionAssert.AreEqual(
+                new byte[] { 0x44, 1, 2, 3, 4 },
+                result.ProtectedHeaders[new CoseHeaderLabel("external-signatures")].EncodedValue.ToArray());
+            Assert.IsFalse(submitted.TryGetReceipts(out _));
+            Assert.IsTrue(result.TryGetReceipts(out List<byte[]>? receipts));
+            CollectionAssert.AreEqual(receiptBytes, receipts!.Single());
+            if (embedPayload)
+            {
+                Assert.IsTrue(submitted.VerifyEmbedded(rsa));
+                Assert.IsTrue(result.VerifyEmbedded(rsa));
+                CollectionAssert.AreEqual(payloadBytes, result.Content!.Value.ToArray());
+            }
+            else
+            {
+                Assert.IsTrue(submitted.VerifyDetached(rsa, payloadBytes));
+                Assert.IsTrue(result.VerifyDetached(rsa, payloadBytes));
+                Assert.IsNull(result.Content);
+            }
+        }
+        finally
+        {
+            File.Delete(signaturePath);
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow("cwt", "missing-separator")]
+    [DataRow("cwt", "unknown:value")]
+    [DataRow("cwt", "exp:not-a-time")]
+    [DataRow("ep", "invalid")]
+    [DataRow("scitt", "invalid")]
+    public async Task ExecuteAsync_WithInvalidSigningOptions_DoesNotSignOrRegister(string option, string value)
+    {
+        string payloadPath = Path.GetTempFileName();
+        string signaturePath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.cose");
+        IConfigurationRoot configuration = CreateConfiguration(payloadPath, signaturePath);
+        configuration[option] = value;
+        try
+        {
+            Assert.AreEqual(
+                PluginExitCode.InvalidArgumentValue,
+                await CreateCommandThatMustNotRun().ExecuteAsync(configuration));
+            Assert.IsFalse(File.Exists(signaturePath));
+        }
+        finally
+        {
+            File.Delete(payloadPath);
+            File.Delete(signaturePath);
+        }
     }
 
     /// <summary>
